@@ -1,0 +1,138 @@
+{.used.}
+import unittest
+import nimblepkg/[options, downloadnim, version, declarativeparser, versiondiscovery, nimenv]
+import std/[os, options, osproc, strutils]
+import chronos
+import testscommon
+from nimblepkg/common import cd
+
+suite "Nim binaries":
+  test "can get all releases":
+    var options = initOptions()
+    let releases = waitFor getOfficialReleases(options)
+    check releases.len > 0
+
+  test "getCsourcesInfoForNim returns pinned hash for v2.0.0":
+    # Regression for the csources bootstrap mismatch:
+    # when nimble has to build Nim from source, it must use the EXACT
+    # csources commit Nim itself was built against (recorded in Nim's
+    # `config/build_config.txt`), not csources_v2/v3 HEAD which drifts.
+    let info = waitFor getCsourcesInfoForNim(newVersion("2.0.0"))
+    check info.isSome
+    let i = info.get
+    check i.dir == "csources_v2"
+    check i.url == "https://github.com/nim-lang/csources_v2.git"
+    check i.branch == "master"
+    check i.hash == "86742fb02c6606ab01a532a0085784effb2e753e"
+
+  test "getCsourcesInfoForNim returns pinned hash for v2.2.10":
+    let info = waitFor getCsourcesInfoForNim(newVersion("2.2.10"))
+    check info.isSome
+    let i = info.get
+    check i.dir == "csources_v3"
+    check i.url == "https://github.com/nim-lang/csources_v3.git"
+    check i.hash == "eeab3ac46e93f10efda8e58c4db02b9438319d71"
+
+  test "getCsourcesInfoForNim returns none for nonexistent version":
+    let info = waitFor getCsourcesInfoForNim(newVersion("999.999.999"))
+    check info.isNone
+
+  test "can download a concrete version":
+    var options = initOptions()
+    let version = newVersion("1.2.8")
+    let path = waitFor downloadNim(version, options)
+    check path.fileExists()
+
+  test "can download and unzip a version. Should also compile it if the precompiled binaries are not available for the current platform":
+    var options = initOptions()
+    let version = newVersion("2.0.4")
+    let extractDir = waitFor downloadAndExtractNim(version, options)
+    check extractDir.isSome
+
+
+  test "Downloading minimal package with Nim should return all the versions":
+    var options = initOptions()
+    let pv = ("nim", VersionRange(kind: verAny))
+    let releases: seq[Version] = waitFor getOfficialReleases(options)
+    let nimBin = some("nim")
+    let minimalPgks = waitFor downloadMinimalPackage(pv, options, nimBin)
+
+    check minimalPgks.len > 0
+    check minimalPgks.len == releases.len
+    for pkg in minimalPgks:
+      check pkg.version in releases
+
+  test "installNimFromBinariesDir should return the installed version":
+    var options = initOptions()
+    let require: PkgTuple = (name: "nim", ver: parseVersionRange("2.0.4"))
+    let nimInstalled = waitFor installNimFromBinariesDir(require, options)
+    check nimInstalled.isSome
+    check nimInstalled.get().ver == newVersion("2.0.4")
+
+  test "should be able to get the package info from the nim extracted folder":
+    var options = initOptions()
+    let require: PkgTuple = (name: "nim", ver: parseVersionRange("2.0.4"))
+    let nimInstalled = waitFor installNimFromBinariesDir(require, options)
+    check nimInstalled.isSome
+    check nimInstalled.get().ver == newVersion("2.0.4")
+    options.nimBin = some options.makeNimBin("nim")
+    let pkgInfo = getPkgInfo(nimInstalled.get().dir, options, nimBin = some("nim"))
+    check pkgInfo.basicInfo.name == "nim"
+
+  test "Should be able to reuse -without compiling- a Nim version":
+    cd "nimnimble":
+      let nimVerDir = "nim2.0.4"
+      cd nimVerDir:
+        removeDir("nimbledeps")
+        let (output, exitCode) = execNimble("install", "-l")
+        var lines = output.processOutput
+        check "iteration: 1" notin lines
+        check "iteration: 2" notin lines
+        check exitCode == QuitSuccess
+
+  test "install nim@#devel from outside a project directory":
+    let tmpDir = getTempDir() / "nimble_test_install_nim"
+    createDir(tmpDir)
+    defer: removeDir(tmpDir)
+    let cmd = nimblePath & " --nimbleDir:" & installDir & " install nim@#devel -y"
+    let (output, exitCode) = execCmdEx(cmd, workingDir = tmpDir)
+    checkpoint(output)
+    check exitCode == QuitSuccess
+    let nimBin = installDir / "bin" / "nim"
+    when defined(windows):
+      check fileExists(nimBin & ".cmd")
+      let nimBinCmd = "cmd /c " & nimBin & ".cmd"
+    else:
+      check fileExists(nimBin) or symlinkExists(nimBin)
+      let nimBinCmd = nimBin
+    # Verify the installed nim is the same as the #devel binary in nimbinaries
+    let (installedVer, _) = execCmdEx(nimBinCmd & " --version")
+    let develNim = getHomeDir() / ".nimble" / "nimbinaries" / "nim-#devel" / "bin" / addFileExt("nim", ExeExt)
+    let (develVer, _) = execCmdEx(develNim & " --version")
+    check installedVer.splitLines[0] == develVer.splitLines[0]
+
+  test "nimble builds with all supported Nim versions":
+    const
+      projectRoot = currentSourcePath().parentDir.parentDir
+      nimVersionRanges = [
+        ("nim ~= 1.6.0", "1.6."),
+        ("nim ~= 2.0.0", "2.0."),
+        ("nim ~= 2.2.0", "2.2."),
+      ]
+    for (nimRange, expectedPrefix) in nimVersionRanges:
+      checkpoint("Building with " & nimRange)
+      let cmd = nimblePath & " build --requires:" & nimRange.quoteShell
+      let (output, exitCode) = execCmdEx(cmd, workingDir = projectRoot)
+      checkpoint(output)
+      check exitCode == QuitSuccess
+      var verifiedVer: bool
+      for line in output.splitLines:
+        if "using" in line and "for compilation" in line:
+          verifiedVer = true
+          let nimBin = line.split("using")[1].split("for compilation")[0].strip()
+          let (verOutput, verExitCode) = execCmdEx(nimBin & " --version")
+          checkpoint(verOutput)
+          check verExitCode == QuitSuccess
+          check "Version " & expectedPrefix in verOutput
+          break
+      check verifiedVer

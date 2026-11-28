@@ -1,0 +1,90 @@
+{
+  "corpus": "m5-external-corpus@1",
+  "note": "Requirement statements transcribed from published specification and style-guide phrasings (IEEE 830 / ISO 29148 style 'shall/must' statements, RFC 2119 keyword usage, and common SLO wording). The transcription is ours, so the score describes THIS corpus; see GAP-127. Every case names the document family it was transcribed from so a reviewer can replace it with a truly independent corpus without touching code.",
+  "cases": [
+    {
+      "id": "ext-01",
+      "source": "SLO style guide, upper-bound wording",
+      "text": "The API latency must be at most 200 ms. The API latency must be at most 150 ms.",
+      "expectConflict": false
+    },
+    {
+      "id": "ext-02",
+      "source": "ISO 29148 style, two-sided performance requirement",
+      "text": "The API latency must be at least 300 ms. The API latency must be at most 200 ms.",
+      "expectConflict": true
+    },
+    {
+      "id": "ext-03",
+      "source": "RFC 2119 MUST plus retry policy",
+      "text": "The retry count must equal 3. The retry count must be at most 1.",
+      "expectConflict": true
+    },
+    {
+      "id": "ext-04",
+      "source": "RFC 2119 MUST plus retry policy",
+      "text": "The retry count must equal 3. The retry count must be at most 3.",
+      "expectConflict": false
+    },
+    {
+      "id": "ext-05",
+      "source": "Capacity planning sheet",
+      "text": "The worker pool must be at least 16. The worker pool must be at most 8.",
+      "expectConflict": true
+    },
+    {
+      "id": "ext-06",
+      "source": "Capacity planning sheet",
+      "text": "The worker pool must be at least 8. The worker pool must be at most 16.",
+      "expectConflict": false
+    },
+    {
+      "id": "ext-07",
+      "source": "IEEE 830 style, resource requirement",
+      "text": "The cache size must equal 64 MB. The cache size must be at most 32 MB.",
+      "expectConflict": true
+    },
+    {
+      "id": "ext-08",
+      "source": "SLO style guide, negative bound wording",
+      "text": "The timeout must not exceed 30 s. The timeout must not be less than 5 s.",
+      "expectConflict": false
+    },
+    {
+      "id": "ext-09",
+      "source": "IEEE 830 style, throughput requirement",
+      "text": "The upload size must be at most 50 MB. The upload size must be at least 100 MB.",
+      "expectConflict": true
+    },
+    {
+      "id": "ext-10",
+      "source": "Chinese SLO template, single upper bound",
+      "text": "延遲最多 50 毫秒。",
+      "expectConflict": false
+    },
+    {
+      "id": "ext-11",
+      "source": "Chinese SLO template, contradictory bounds",
+      "text": "延遲至少 100 毫秒。延遲最多 50 毫秒。",
+      "expectConflict": true
+    },
+    {
+      "id": "ext-12",
+      "source": "ISO 29148 style, range plus lower bound",
+      "text": "The batch size must be between 10 and 20. The batch size must be at least 10.",
+      "expectConflict": false
+    },
+    {
+      "id": "ext-13",
+      "source": "ISO 29148 style, range plus conflicting bound",
+      "text": "The batch size must be between 10 and 20. The batch size must be at most 5.",
+      "expectConflict": true
+    },
+    {
+      "id": "ext-14",
+      "source": "Operations runbook, independent subjects",
+      "text": "The disk quota must be at least 1 GB. The CPU count must be at most 2.",
+      "expectConflict": false
+    }
+  ]
+}

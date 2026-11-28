@@ -1,0 +1,1395 @@
+import sat/[sat, satvars]
+import version, packageinfotypes, packageinfo, options, tools, cli, common, urls
+import versiondiscovery
+import lockfile, declarativeparser, sha1hashes
+
+import compat/[sequtils]
+import std/[tables, algorithm, sets, strutils, options, strformat, os]
+import chronos
+
+type  
+  SatVarInfo* = object # attached information for a SAT variable
+    pkg*: string
+    version*: Version
+    index*: int
+
+  Form* = object
+    f*: Formular
+    mapping*: Table[VarId, SatVarInfo]
+    idgen*: int32
+  
+  Requirements* = object
+    deps*: seq[PkgTuple] #@[(name, versRange)]
+    version*: Version
+    nimVersion*: Version
+    v*: VarId
+    err*: string
+
+  DependencyVersion* = object  # Represents a specific version of a project.
+    version*: Version
+    url*: string
+    req*: int # index into graph.reqs so that it can be shared between versions
+    v*: VarId
+    # req: Requirements
+
+  Dependency* = object
+    pkgName*: string
+    url*: string
+    versions*: seq[DependencyVersion]
+    active*: bool
+    activeVersion*: int
+    isRoot*: bool
+
+  DepGraph* = object
+    nodes*: seq[Dependency]
+    reqs*: seq[Requirements]
+    packageToDependency*: Table[string, int] #package.name -> index into nodes
+    # reqsByDeps: Table[Requirements, int]
+
+    
+  VersionAttempt = tuple[pkgName: string, version: Version]
+
+# var urlToName: Table[string, string] = initTable[string, string]()
+
+proc dumpPackageVersionTable*(pkg: PackageInfo, pkgVersionTable: Table[string, PackageVersions], options: Options, nimBin: Option[string])
+
+
+proc hasKey(packageToDependency: Table[string, int], dep: string): bool =
+  for k in packageToDependency.keys:
+    if cmpIgnoreCase(k, dep) == 0:
+      return true
+  false
+
+proc getKey(packageToDependency: Table[string, int], dep: string): int =
+  for k in packageToDependency.keys:
+    if cmpIgnoreCase(k, dep) == 0:
+      return packageToDependency[k]
+  raise newException(KeyError, dep & " not found")
+
+proc findDependencyForDep(g: DepGraph; dep: string): int {.inline.} =
+  if not g.packageToDependency.hasKey(dep):
+    return -1
+  result = g.packageToDependency.getKey(dep)
+
+proc createRequirements(pkg: PackageMinimalInfo): Requirements =
+  result.deps = pkg.requires
+  result.version = pkg.version
+  result.nimVersion = pkg.requires.getNimVersion()
+
+proc cmp(a, b: DependencyVersion, algorithm: ResolutionAlgorithm): int =
+  ## Orders versions so the SAT solver's "try FALSE first" strategy lands on the
+  ## desired one. The solver assigns lower VarIds (earlier in this order) first
+  ## and tries them FALSE, so the LAST version in this order is the most
+  ## preferred. Special versions (#head, #branch, …) are always placed FIRST
+  ## (least preferred) so regular/tagged versions win, in both algorithms.
+  ##
+  ## - raMaxVer: regular versions ascending  -> newest is last  -> newest wins.
+  ## - raMinVer: regular versions descending -> oldest is last  -> oldest wins.
+  let aIsSpecial = a.version.isSpecial
+  let bIsSpecial = b.version.isSpecial
+
+  # Special versions come first (treated as "least preferred") in both modes.
+  if aIsSpecial and not bIsSpecial:
+    return -1
+  elif bIsSpecial and not aIsSpecial:
+    return 1
+
+  # Both special or both regular: normal comparison, reversed for raMinVer.
+  let c =
+    if a.version < b.version: -1
+    elif a.version == b.version: 0
+    else: 1
+  if algorithm == raMinVer: -c else: c
+
+proc getRequirementFromGraph(g: var DepGraph, pkg: PackageMinimalInfo): int =
+  var temp = createRequirements(pkg)
+  for i in countup(0, g.reqs.len-1):
+    if g.reqs[i] == temp: return i
+  g.reqs.add temp
+  g.reqs.len-1
+  
+proc toDependencyVersion(g: var DepGraph, pkg: PackageMinimalInfo): DependencyVersion =
+  result.version = pkg.version
+  result.req = getRequirementFromGraph(g, pkg) 
+  result.url = pkg.url
+
+proc toDependency(g: var DepGraph, pkg: PackageVersions): Dependency = 
+  result.pkgName = pkg.pkgName
+  result.versions = pkg.versions.mapIt(toDependencyVersion(g, it))
+  assert pkg.versions.len > 0, "Package must have at least one version"
+  result.isRoot = pkg.versions[0].isRoot
+  result.url = pkg.versions[0].url
+
+proc toDepGraph*(versions: Table[string, PackageVersions]): DepGraph =
+  var root: PackageVersions
+  for pv in versions.values:
+    if pv.versions[0].isRoot:
+      root = pv
+    else:
+      result.nodes.add toDependency(result, pv)
+  assert root.pkgName != "", "No root package found"
+  result.nodes.insert(toDependency(result, root), 0)
+  # Fill the other field and I should be good to go?
+  for i in countup(0, result.nodes.len-1):
+    result.packageToDependency[result.nodes[i].pkgName] = i
+    #also add the urls
+    for ver in result.nodes[i].versions:
+      if ver.url != "":
+        # echo "ADDING URL: ", ver.url
+        result.packageToDependency[ver.url] = i
+
+proc toFormular*(g: var DepGraph, algorithm = raMaxVer): Form =
+  result = Form()
+  var b = Builder()
+  b.openOpr(AndForm)
+
+  # First pass: Assign variables and encode version selection constraints
+  for p in mitems(g.nodes):
+    if p.versions.len == 0: continue
+    p.versions.sort(proc (x, y: DependencyVersion): int = cmp(x, y, algorithm))
+    
+    # Version selection constraint
+    # Assign variables to all versions first (in ascending order, so older = lower VarId)
+    for ver in mitems p.versions:
+      ver.v = VarId(result.idgen)
+      result.mapping[ver.v] = SatVarInfo(pkg: p.pkgName, version: ver.version, index: result.idgen)
+      inc result.idgen
+    
+    # Add constraint with versions in ascending order (oldest first)
+    # SAT solver's freeVariable picks the first variable it sees, then tries FALSE first.
+    # By putting older versions first, the solver tries to set them FALSE, preferring newer versions.
+    if p.isRoot:
+      b.openOpr(ExactlyOneOfForm)
+      for i in countup(0, p.versions.high):
+        b.add(p.versions[i].v)
+      b.closeOpr()
+    else:
+      b.openOpr(ZeroOrOneOfForm)
+      for i in countup(0, p.versions.high):
+        b.add(p.versions[i].v)
+      b.closeOpr()
+
+  # Second pass: Encode dependency implications
+  for p in mitems(g.nodes):
+    for ver in p.versions.mitems:
+      var allDepsCompatible = true
+
+      # First check if all dependencies can be satisfied
+      for dep, q in items g.reqs[ver.req].deps:
+        let depIdx = findDependencyForDep(g, dep)
+        if depIdx < 0:
+          # Dependency not in the graph at all (e.g. removed from registry).
+          # This version cannot be selected.
+          allDepsCompatible = false
+          break
+        let depNode = g.nodes[depIdx]
+
+        var hasCompatible = false
+        for depVer in depNode.versions:
+          if depVer.version.satisfiesConstraint(q):
+            hasCompatible = true
+            break
+
+        if not hasCompatible:
+          allDepsCompatible = false
+          break
+
+      # If any dependency can't be satisfied, make this version unsatisfiable
+      if not allDepsCompatible:
+        b.addNegated(ver.v)
+        continue
+
+      # Add implications for each dependency
+      for dep, q in items g.reqs[ver.req].deps:
+        let depIdx = findDependencyForDep(g, dep)
+        if depIdx < 0:
+          continue
+        let depNode = g.nodes[depIdx]
+
+        # Collect compatible versions (node is sorted oldest first)
+        var compatibleVersions: seq[VarId] = @[]
+        for depVer in depNode.versions:
+          if depVer.version.satisfiesConstraint(q):
+            compatibleVersions.add(depVer.v)
+
+        if compatibleVersions.len == 0:
+          continue
+
+        # Add implication: if this version is selected, one of its compatible deps must be selected
+        # Add oldest versions first in the OR clause so solver tries to set them FALSE
+        b.openOpr(OrForm)
+        b.addNegated(ver.v)  # not A
+        b.openOpr(OrForm)    # or (B_oldest or B_... or B_newest)
+        for i in countup(0, compatibleVersions.high):
+          b.add(compatibleVersions[i])
+        b.closeOpr()
+        b.closeOpr()
+  
+  b.closeOpr()
+  result.f = toForm(b)
+
+proc toString(x: SatVarInfo): string =
+  "(" & x.pkg & ", " & $x.version & ")"
+
+proc debugFormular*(g: var DepGraph; f: Form; s: Solution) =
+  echo "FORM: ", f.f
+  #for n in g.nodes:
+  #  echo "v", n.v.int, " ", n.pkg.url
+  for k, v in pairs(f.mapping):
+    echo "v", k.int, ": ", v
+  let m = maxVariable(f.f)
+  for i in 0 ..< m:
+    if s.isTrue(VarId(i)):
+      echo "v", i, ": T"
+    else:
+      echo "v", i, ": F"
+
+proc getNodeByReqIdx(g: var DepGraph, reqIdx: int): Option[Dependency] =
+  for n in g.nodes:
+    if n.versions.anyIt(it.req == reqIdx):
+      return some n
+  none(Dependency)
+
+proc analyzeVersionSelection(g: DepGraph, f: Form, s: Solution): string =
+  result = "Version selection analysis:\n"
+  
+  # Check which versions were selected
+  for node in g.nodes:
+    result.add &"\nPackage {node.pkgName}:"
+    var selectedVersion: Option[Version]
+    for ver in node.versions:
+      if s.isTrue(ver.v):
+        selectedVersion = some(ver.version)
+        result.add &"\n  Selected: {ver.version}"
+        # Show requirements for selected version
+        let reqs = g.reqs[ver.req].deps
+        result.add "\n  Requirements:"
+        for req in reqs:
+          result.add &"\n    {req.name} {req.ver}"
+    if selectedVersion.isNone:
+      result.add "\n  No version selected!"
+      result.add "\n  Available versions:"
+      for ver in node.versions:
+        result.add &"\n    {ver.version}"
+
+proc generateUnsatisfiableMessage(g: var DepGraph, f: Form, s: Solution): string =
+  var conflicts: seq[string] = @[]
+  for reqIdx, req in g.reqs:
+    if not s.isTrue(req.v):  # Check if the requirement's corresponding variable was not satisfied
+      for dep in req.deps:
+        var dep = dep
+        let depNodeIdx = findDependencyForDep(g, dep.name)
+        let depVersions = g.nodes[depNodeIdx].versions
+        let satisfiableVersions = 
+          depVersions.filterIt(it.version.withinRange(dep.ver) and s.isTrue(it.v))
+        
+        if satisfiableVersions.len == 0:
+          # No version of this dependency could satisfy the requirement
+          # Find which package/version had this requirement
+          let reqNode = g.getNodeByReqIdx(reqIdx)
+          if reqNode.isSome:
+            let pkgName = reqNode.get.pkgName
+            conflicts.add(&"Requirement '{dep.name} {dep.ver}' required by '{pkgName} {req.version}' could not be satisfied.")
+  
+  if conflicts.len == 0:
+    return "Dependency resolution failed due to unsatisfiable dependencies, but specific conflicts could not be determined."
+  else:
+    return "Dependency resolution failed due to the following conflicts:\n" & conflicts.join("\n")
+
+proc safeSatisfiable(f: Form, s: var Solution): bool =
+  try:
+    if satisfiable(f.f, s):
+      return true
+    else:
+      return false
+  except SatOverflowError:
+    return false
+
+proc findMinimalFailingSet*(g: var DepGraph): tuple[failingSet: seq[PkgTuple], output: string] =
+  var minimalFailingSet: seq[PkgTuple] = @[]
+  let rootNode = g.nodes[0]
+  let rootVersion = rootNode.versions[0]
+  var allDeps = g.reqs[rootVersion.req].deps
+  
+  # Try removing one dependency at a time to see if it makes it satisfiable
+  for i in 0..<allDeps.len:
+    var reducedDeps = allDeps
+    reducedDeps.delete(i)
+    var tempGraph = g
+    tempGraph.reqs[rootVersion.req].deps = reducedDeps
+    let tempForm = toFormular(tempGraph)
+    var tempSolution = createSolution(tempForm.idgen)
+    if not safeSatisfiable(tempForm, tempSolution):
+      minimalFailingSet.add(allDeps[i])
+  
+  # Generate error message
+  var output = ""
+  if minimalFailingSet.len > 0:
+    output = "Dependency resolution failed. Minimal set of conflicting dependencies:\n"
+    var allRequirements = initTable[string, seq[VersionRange]]()
+    for dep in minimalFailingSet:
+      let depNodeIdx = g.findDependencyForDep(dep.name)
+      if depNodeIdx >= 0:
+        let depNode = g.nodes[depNodeIdx]
+        for ver in depNode.versions:
+          if ver.version.withinRange(dep.ver):
+            let reqs = g.reqs[ver.req].deps
+            for req in reqs:
+              if req.name notin allRequirements:
+                allRequirements[req.name] = @[]
+              allRequirements[req.name].add(req.ver)
+    
+    # Show deps with conflicts
+    for dep in minimalFailingSet:
+      output.add(&" \n + {dep.name} {dep.ver}")
+      let depNodeIdx = g.findDependencyForDep(dep.name)
+      if depNodeIdx >= 0:
+        let depNode = g.nodes[depNodeIdx]
+        var shownReqs = initHashSet[string]()
+        for ver in depNode.versions:
+          if ver.version.withinRange(dep.ver):
+            let reqs = g.reqs[ver.req].deps
+            for req in reqs:
+              let reqKey = req.name & $req.ver
+              if allRequirements[req.name].len > 1 and reqKey notin shownReqs:
+                output.add(&"\n\t -{req.name} {req.ver}")
+                shownReqs.incl(reqKey)
+  
+  (minimalFailingSet, output)
+
+proc solve*(g: var DepGraph; f: Form, packages: var Table[string, Version], output: var string, 
+           triedVersions: var seq[VersionAttempt], options: Options): bool {.instrument.} =
+  let m = f.idgen
+  var s = createSolution(m)
+  if safeSatisfiable(f, s):
+    # output.add analyzeVersionSelection(g, f, s)
+    for n in mitems g.nodes:
+      if n.isRoot: n.active = true
+    for i in 0 ..< m:
+      if s.isTrue(VarId(i)) and f.mapping.hasKey(VarId i):
+        let m = f.mapping[VarId i]
+        let idx = findDependencyForDep(g, m.pkg)
+        g.nodes[idx].active = true
+        g.nodes[idx].activeVersion = m.index
+
+    for n in items g.nodes:
+      for v in items(n.versions):
+        let item = f.mapping[v.v]
+        if s.isTrue(v.v):
+          packages[item.pkg] = item.version
+          output.add &"{item.pkg}  [x]  {toString item} \n"
+        else:
+          output.add &"{item.pkg}  [ ]  {toString item} \n"
+    return true
+  else:    
+    output.add &"\nFailed to find satisfiable solution (pass: {options.satResult.pass}):\n"
+    output.add analyzeVersionSelection(g, f, s)
+    let (failingSet, errorMsg) = findMinimalFailingSet(g)
+    if failingSet.len > 0:
+      var newGraph = g
+      
+      # Try each failing package
+      for pkg in failingSet:
+        let idx = findDependencyForDep(newGraph, pkg.name)
+        if idx >= 0:
+          let originalVersions = newGraph.nodes[idx].versions
+          # Try each version once, from newest to oldest
+          for ver in originalVersions:
+            let attempt = (pkgName: pkg.name, version: ver.version)
+            if attempt notin triedVersions:
+              triedVersions.add(attempt)
+              # echo "Trying package ", pkg.name, " version ", ver.version
+              newGraph.nodes[idx].versions = @[ver]  # Try just this version
+              let newForm = toFormular(newGraph, options.resolutionAlgorithm)
+              if solve(newGraph, newForm, packages, output, triedVersions, options):
+                return true
+          # Restore original versions if no solution found
+          newGraph.nodes[idx].versions = originalVersions
+      
+      output.add "\n\nFinal error message:\n"  # Add a separator
+      output.add errorMsg
+    else:
+      output.add "\n\nFinal error message:\n"  # Add a separator
+      output.add generateUnsatisfiableMessage(g, f, s)
+    false
+
+
+proc solve*(g: var DepGraph; f: Form, packages: var Table[string, Version], output: var string, options: Options): bool =
+  var triedVersions = newSeq[VersionAttempt]()
+  solve(g, f, packages, output, triedVersions, options)
+
+proc collectReverseDependencies*(targetPkgName: string, graph: DepGraph): seq[(string, Version)] =
+  # Build URL lookup table once
+  var urlToPkgName = initTable[string, string]()
+  for node in graph.nodes:
+    if cmpIgnoreCase(node.pkgName, targetPkgName) == 0:
+      for version in node.versions:
+        if version.url != "":
+          urlToPkgName[version.url.toLower] = node.pkgName
+
+  for node in graph.nodes:
+    for version in node.versions:
+      for (depName, ver) in graph.reqs[version.req].deps:
+        if cmpIgnoreCase(depName, targetPkgName) == 0:
+          let revDep = (node.pkgName, version.version)
+          result.addUnique revDep
+        elif urlToPkgName.hasKey(depName.toLower):
+          # Check if this dependency matches by URL
+          let revDep = (node.pkgName, version.version)
+          result.addUnique revDep
+
+proc getReachablePackages(graph: DepGraph): HashSet[string] =
+  ## BFS traversal to find all packages reachable from root.
+  ## Returns package names that are required by the root's dependency tree.
+  ## Names are stored lowercase for case-insensitive comparison.
+  result = initHashSet[string]()  # Lowercase names
+  var queue: seq[string] = @[]
+
+  var graphPackages = initTable[string, string]()  # lowercase -> original
+  for key in graph.packageToDependency.keys:
+    graphPackages[key.toLowerAscii] = key
+
+  let rootNode = graph.nodes[0]
+  result.incl(rootNode.pkgName.toLowerAscii)
+  for ver in rootNode.versions:
+    for dep, q in items graph.reqs[ver.req].deps:
+      let depLower = dep.toLowerAscii
+      if depLower notin result:
+        result.incl(depLower)
+        if depLower in graphPackages:
+          queue.add(graphPackages[depLower])  # Use graph's version of the name
+
+  while queue.len > 0:
+    let current = queue.pop()
+    let idx = graph.packageToDependency[current]
+    for ver in graph.nodes[idx].versions:
+      for dep, q in items graph.reqs[ver.req].deps:
+        let depLower = dep.toLowerAscii
+        if depLower notin result:
+          result.incl(depLower)
+          if depLower in graphPackages:
+            queue.add(graphPackages[depLower])  # Use graph's version of the name
+
+proc getSolvedPackages*(pkgVersionTable: Table[string, PackageVersions], output: var string, options: Options): seq[SolvedPackage] {.instrument.} =
+  var graph = pkgVersionTable.toDepGraph()
+
+  # Only validate packages reachable from root, not ALL packages in the table.
+  # Pre-loaded cached packages may have deps not relevant to this resolution;
+  # those will be handled by toFormular (marked as unsatisfiable).
+
+  var lowerCasePackages = initHashSet[string]()
+  for key in graph.packageToDependency.keys:
+    lowerCasePackages.incl(key.toLowerAscii)
+
+  let reachable = getReachablePackages(graph)
+  var missingDeps: seq[string]
+  for pkgName in reachable:
+    if pkgName.toLowerAscii notin lowerCasePackages:
+      missingDeps.add pkgName
+  if missingDeps.len > 0:
+    # Check if ALL versions that require the missing deps also have alternative
+    # versions that don't. If so, the solver can still find a solution by picking
+    # versions that don't need the missing packages.
+    var allMissingAreOptional = true
+    for missing in missingDeps:
+      # Find which packages require this missing dep
+      for node in graph.nodes:
+        var hasVersionWithout = false
+        var hasVersionWith = false
+        for ver in node.versions:
+          var needsMissing = false
+          for dep, q in items graph.reqs[ver.req].deps:
+            if dep.toLowerAscii == missing.toLowerAscii:
+              needsMissing = true
+              break
+          if needsMissing:
+            hasVersionWith = true
+          else:
+            hasVersionWithout = true
+        # If a package has versions requiring the missing dep but no alternatives, it's fatal
+        if hasVersionWith and not hasVersionWithout:
+          allMissingAreOptional = false
+          break
+      if not allMissingAreOptional:
+        break
+    if not allMissingAreOptional:
+      output.add "Missing dependencies: " & missingDeps.join(", ") & "\n"
+      for k, v in pkgVersionTable:
+        output.add &"Package {k} \n"
+        for v in v.versions:
+          output.add &"\t \t Version {v.version} requires: {v.requires} \n"
+      if options.satResult.gitErrors.len > 0:
+        output.add "The following errors occurred during package discovery (could be network issues):\n"
+        for err in options.satResult.gitErrors:
+          output.add &"  - {err}\n"
+      return newSeq[SolvedPackage]()
+    
+  let form = toFormular(graph, options.resolutionAlgorithm)
+  var packages = initTable[string, Version]()
+  var triedVersions: seq[VersionAttempt] = @[]
+  discard solve(graph, form, packages, output, triedVersions, options)
+
+  for pkg, ver in packages:
+    let nodeIdx = graph.packageToDependency.getKey(pkg)
+    for dep in graph.nodes[nodeIdx].versions:
+      if dep.version == ver:
+        let reqIdx = dep.req
+        let deps =  graph.reqs[reqIdx].deps
+        let solvedPkg = SolvedPackage(pkgName: pkg, version: ver, 
+          requirements: deps, 
+          reverseDependencies: collectReverseDependencies(pkg, graph),
+        )
+        result.add solvedPkg
+  
+  # Create lookup table for O(1) package access
+  var pkgLookup = initTable[string, SolvedPackage]()
+  for pkg in result:
+    pkgLookup[pkg.pkgName] = pkg
+
+  # Collect the deps for every solved package
+  for solvedPkg in result.mitems:
+    for (depName, depVer) in solvedPkg.requirements:
+      if pkgLookup.hasKey(depName):
+        let otherPkg = pkgLookup[depName]
+        if otherPkg.version.withinRange(depVer):
+          solvedPkg.deps.add(otherPkg)
+  # Collect reverse deps as solved package
+  for solvedPkg in result.mitems:
+    for (depName, depVer) in solvedPkg.reverseDependencies:
+      if pkgLookup.hasKey(depName):
+        solvedPkg.reverseDeps.add(pkgLookup[depName])
+
+proc topologicalSort*(solvedPkgs: seq[SolvedPackage]): seq[SolvedPackage] {.instrument.}  =
+  var inDegree = initTable[string, int]()
+  var adjList = initTable[string, seq[string]]()
+  var zeroInDegree: seq[string] = @[]
+  # Create a lookup table for O(1) package access
+  var pkgLookup = initTable[string, SolvedPackage]()
+
+  # Initialize in-degree and adjacency list using requirements
+  for pkg in solvedPkgs:
+    let pkgNameLower = pkg.pkgName.toLowerAscii
+    pkgLookup[pkgNameLower] = pkg
+    if not inDegree.hasKey(pkgNameLower):
+      inDegree[pkgNameLower] = 0  # Ensure every package is in the inDegree table
+    for dep in pkg.requirements:
+      let depNameLower = dep.name.toLowerAscii
+      if depNameLower notin adjList:
+        adjList[depNameLower] = @[pkgNameLower]
+      else:
+        adjList[depNameLower].add(pkgNameLower)
+      inDegree[pkgNameLower].inc  # Increase in-degree of this pkg since it depends on dep
+
+  # Find all nodes with zero in-degree
+  for (pkgName, degree) in inDegree.pairs:
+    if degree == 0:
+      zeroInDegree.add(pkgName)
+
+  # Perform the topological sorting
+  while zeroInDegree.len > 0:
+    let current = zeroInDegree.pop()
+    let currentPkg = pkgLookup[current]
+    result.add(currentPkg)
+    for neighbor in adjList.getOrDefault(current, @[]):
+      inDegree[neighbor] -= 1
+      if inDegree[neighbor] == 0:
+        zeroInDegree.add(neighbor) 
+
+proc isSystemNimCompatible*(solvedPkgs: seq[SolvedPackage], options: Options, nimVersion: Option[Version]): bool =
+  if options.action.typ in {actionLock, actionDeps} or options.hasNimInLockFile():
+    return false
+  for solvedPkg in solvedPkgs:
+    for req in solvedPkg.requirements:
+      if req.isNim and nimVersion.isSome and not nimVersion.get.withinRange(req.ver):
+        return false
+  true
+
+proc areAllReqAny(dep: SolvedPackage): bool =
+  #Checks where all the requirements by other packages in the solution are any
+  #This allows for using a special version to meet the requirement of the solution
+  #Scenario will be, int he package list there is only a special version but all requirements
+  #are any. So it wont need to download a regular version but just use the special version.
+  for rev in dep.reverseDeps:
+    for req in rev.requirements:
+      if dep.pkgName == req.name:
+        if req.ver.kind != verAny:
+          return false
+  true
+
+proc normalizeGitUrl*(url: string): string =
+  ## Normalize a git URL for comparison: strip trailing ".git" and "/", lowercase.
+  ## e.g. "https://github.com/user/repo.git" == "https://github.com/user/repo"
+  result = url.strip(chars = {'/'})
+  if result.endsWith(".git"):
+    result = result[0..^5]
+  result = result.toLowerAscii()
+
+proc getPackageNameFromUrl*(pv: PkgTuple, pkgVersionTable: Table[string, PackageVersions], options: Options): string =
+  let normalizedPvName = normalizeGitUrl(pv.name)
+  var candidates: seq[string] = @[]
+  for pkgName, pkgVersions in pkgVersionTable:
+    for pkgVersion in pkgVersions.versions:
+      if normalizeGitUrl(pkgVersion.url) == normalizedPvName:
+        candidates.add(pkgName)
+
+  # Prefer package names that are not URLs
+  for candidate in candidates:
+    if not candidate.isUrl:
+      return candidate
+
+  # If no non-URL candidate, return the first one
+  if candidates.len > 0:
+    return candidates[0]
+
+proc getUrlFromPkgName*(pkgName: string, pkgVersionTable: Table[string, PackageVersions], options: Options): string =
+  for pkgTableName, pkgVersions in pkgVersionTable:
+    for pkgVersion in pkgVersions.versions:
+      if pkgVersion.name.toLower == pkgName.toLower:
+        return pkgVersion.url
+  return ""
+
+proc normalizeRequirements*(pkgVersionTable: var Table[string, PackageVersions], options: Options) {.instrument.} =
+  for pkgName, pkgVersions in pkgVersionTable.mpairs:
+    for pkgVersion in pkgVersions.versions.mitems:
+      for req in pkgVersion.requires.mitems:
+        if req.name.isUrl:
+          let newPkgName = getPackageNameFromUrl(req, pkgVersionTable, options)
+          if newPkgName != "":
+            let oldReq = req.name
+            req.name = newPkgName
+            options.satResult.normalizedRequirements[newPkgName] = oldReq
+        req.name = req.name.resolveAlias(options)
+
+proc normalizeSpecialVersions*(pkgVersionTable: var Table[string, PackageVersions], options: Options) {.instrument.} =
+  ## First-#-wins: when multiple special versions exist for the same package
+  ## (e.g. asynctools#commit_a from jester, asynctools#commit_b from httpbeast),
+  ## keep only the first one encountered (topologically closest to root, since
+  ## processRequirements traverses depth-first from root). Rewrite all other
+  ## special requirements for that package to use the winner.
+  var winners = initTable[string, Version]()  # pkgName -> winning special version
+
+  # Phase 1: find packages with multiple special versions, pick the first one
+  for pkgName, pkgVersions in pkgVersionTable.mpairs:
+    if pkgName.isNim:
+      continue
+    var specialVersions: seq[Version] = @[]
+    for v in pkgVersions.versions:
+      if v.version.isSpecial:
+        specialVersions.add v.version
+    if specialVersions.len > 1:
+      let winner = specialVersions[0]  # first = topologically first (DFS order)
+      let others = specialVersions[1..^1].mapIt($it).join(", ")
+      if not options.lenient:
+        raise newNimbleError[NimbleError](
+          &"Multiple dependencies require different special versions of '{pkgName}': " &
+          &"{specialVersions[0]}, {others}.")
+      winners[pkgName] = winner
+      pkgVersions.versions = pkgVersions.versions.filterIt(
+        not it.version.isSpecial or it.version == winner
+      )
+      displayWarning(&"Multiple dependencies require different special versions of '{pkgName}': " &
+        &"using {winner}, ignoring {others}. This will become an error in future versions.", HighPriority)
+
+  # Phase 2: remove URL-keyed table entries for packages that have a winner
+  # and fix normalizedRequirements so it points to the correct URL
+  if winners.len > 0:
+    var keysToRemove: seq[string] = @[]
+    var winnerUrls = initTable[string, string]()  # pkgName -> URL of fork that has the winning version
+    for key, pkgVersions in pkgVersionTable:
+      if key.isUrl and pkgVersions.versions.len > 0:
+        let name = pkgVersions.versions[0].name.toLower
+        if name in winners:
+          for v in pkgVersions.versions:
+            if v.version == winners[name]:
+              winnerUrls[name] = key
+              break
+          keysToRemove.add key
+    for key in keysToRemove:
+      pkgVersionTable.del key
+    # Update normalizedRequirements: point to the winning fork's URL,
+    # or remove the entry if the winner came from a name-based requirement
+    # (so normal package resolution finds the official URL from packages.json)
+    for name, winner in winners:
+      if name in winnerUrls:
+        options.satResult.normalizedRequirements[name] = winnerUrls[name]
+      elif name in options.satResult.normalizedRequirements:
+        options.satResult.normalizedRequirements.del name
+
+    # Phase 3: rewrite requirements across the table to use winning versions
+    for pkgName, pkgVersions in pkgVersionTable.mpairs:
+      for pkgVersion in pkgVersions.versions.mitems:
+        for req in pkgVersion.requires.mitems:
+          let reqName = req.name.toLower
+          if reqName in winners and req.ver.kind == verSpecial and req.ver.spe != winners[reqName]:
+            req.ver = VersionRange(kind: verSpecial, spe: winners[reqName])
+proc postProcessSolvedPkgs*(solvedPkgs: var seq[SolvedPackage], options: Options, nimBin: Option[string]) {.instrument.} =
+  #Prioritizes fileUrl packages over the regular packages defined in the requirements
+  var fileUrlPkgs: seq[PackageInfo] = @[]
+  for solved in solvedPkgs:
+    if solved.pkgName.isFileURL:
+      let pkg = getPackageFromFileUrl(solved.pkgName, options, nimBin)
+      fileUrlPkgs.add pkg
+  var toReplace: seq[SolvedPackage] = @[]
+  for solved in solvedPkgs:
+    for fileUrlPkg in fileUrlPkgs:
+      if solved.pkgName == fileUrlPkg.basicInfo.name:
+        toReplace.add solved
+        break
+  solvedPkgs = solvedPkgs.filterIt(it notin toReplace)
+
+proc buildCompatTable*(satResult: SATResult, solvedPkgs: seq[SolvedPackage],
+    freshSolvedPkgs: seq[SolvedPackage], pkgListDecl: seq[PackageInfo],
+    options: Options): Table[string, PackageVersions] =
+  ## Build a pkgVersionTable with one version per package for compatibility
+  ## checking. Uses real requires from pkgListDecl for locked packages and
+  ## from freshSolvedPkgs for upgraded/new packages.
+  var freshLookup = initTable[string, SolvedPackage]()
+  for sp in freshSolvedPkgs:
+    freshLookup[sp.pkgName.toLowerAscii()] = sp
+
+  var rootMinimal = satResult.rootPackage.getMinimalInfo(options)
+  rootMinimal.isRoot = true
+  result[rootMinimal.name] = PackageVersions(pkgName: rootMinimal.name, versions: @[rootMinimal])
+
+  # Add nim so that `requires "nim >= X"` constraints can be validated
+  let nimVersion = satResult.nimResolved.version
+  if nimVersion != notSetVersion:
+    let nimMinimal = PackageMinimalInfo(name: "nim", version: nimVersion)
+    result["nim"] = PackageVersions(pkgName: "nim", versions: @[nimMinimal])
+
+  for solvedPkg in solvedPkgs:
+    if solvedPkg.pkgName == satResult.rootPackage.basicInfo.name: continue
+    if solvedPkg.pkgName.isNim: continue
+    let key = solvedPkg.pkgName.toLowerAscii()
+    # For upgraded/new packages, use requirements from the fresh SAT solve
+    if key in freshLookup:
+      let tempPkg = freshLookup[key]
+      let minimal = PackageMinimalInfo(
+        name: solvedPkg.pkgName, version: tempPkg.version,
+        requires: tempPkg.requirements)
+      result[solvedPkg.pkgName] = PackageVersions(
+        pkgName: solvedPkg.pkgName, versions: @[minimal])
+      continue
+    # For locked packages, get real requires from installed packages
+    var found = false
+    for pkg in pkgListDecl:
+      if cmpIgnoreCase(pkg.basicInfo.name, solvedPkg.pkgName) == 0 and
+        pkg.basicInfo.version == solvedPkg.version:
+        result[solvedPkg.pkgName] = PackageVersions(
+          pkgName: solvedPkg.pkgName, versions: @[pkg.getMinimalInfo(options)])
+        found = true
+        break
+    if not found:
+      let minimal = PackageMinimalInfo(
+        name: solvedPkg.pkgName, version: solvedPkg.version,
+        requires: solvedPkg.requirements)
+      result[solvedPkg.pkgName] = PackageVersions(
+        pkgName: solvedPkg.pkgName, versions: @[minimal])
+
+proc validateUpgradeCompat*(satResult: SATResult, solvedPkgs: seq[SolvedPackage],
+    freshSolvedPkgs: seq[SolvedPackage], pkgListDecl: seq[PackageInfo],
+    options: Options) =
+  ## Verify that the upgraded packages are compatible with the locked deps.
+  ## Raises NimbleError if the combination is unsatisfiable.
+  let compatTable = buildCompatTable(satResult, solvedPkgs, freshSolvedPkgs, pkgListDecl, options)
+  var output = ""
+  let solved = compatTable.getSolvedPackages(output, options)
+  if solved.len == 0:
+    raise newNimbleError[NimbleError](
+      "Upgrade is incompatible with locked dependencies:\n" & output)
+
+proc solveLocalPackages(root: PackageMinimalInfo, pkgList: seq[PackageInfo], options: Options, output: var string, solvedPkgs: var seq[SolvedPackage], nimBin: Option[string]): HashSet[PackageInfo] =
+  ## Try to solve using only installed packages (no cache, no downloads).
+  ## Returns the solved packages if successful, or an empty set if local
+  ## packages don't satisfy all constraints. See #1648.
+  # Reset the output param up front: on the failure path we return without
+  # touching `solvedPkgs`, so a solution left over from a previous solve pass
+  # (e.g. a retry via withNimBinFallback) would otherwise leak into the
+  # caller's local-solve early-return guard and skip full resolution.
+  solvedPkgs = @[]
+  var localTable = initTable[string, PackageVersions]()
+  localTable[root.name] = PackageVersions(pkgName: root.name, versions: @[root])
+  let rootPkgName = root.name.toLowerAscii()
+  let nonRootPkgs = pkgList.filterIt(it.basicInfo.name.toLowerAscii() != rootPkgName)
+  localTable.fillPackageTableFromPreferred(nonRootPkgs.mapIt(it.getMinimalInfo(options)))
+  var localOutput = ""
+  let localSolved = localTable.getSolvedPackages(localOutput, options)
+  if localSolved.len == 0:
+    return  # Local solve failed, caller should fall back to full resolution
+  localTable.normalizeRequirements(options)
+  localTable.normalizeSpecialVersions(options)
+  options.satResult.pkgVersionTable = localTable
+  solvedPkgs = localTable.getSolvedPackages(output, options).topologicalSort()
+  solvedPkgs.postProcessSolvedPkgs(options, nimBin)
+  var pkgs: HashSet[PackageInfo]
+  for solvedPkg in solvedPkgs:
+    if solvedPkg.pkgName == root.name: continue
+    for pkgInfo in pkgList:
+      if (cmpIgnoreCase(pkgInfo.basicInfo.name, solvedPkg.pkgName) == 0 or cmpIgnoreCase(pkgInfo.metadata.url, solvedPkg.pkgName) == 0) and
+        pkgInfo.basicInfo.version == solvedPkg.version:
+        pkgs.incl pkgInfo
+        break
+  return pkgs
+
+proc solvePackages*(rootPkg: PackageInfo, pkgList: seq[PackageInfo], pkgsToInstall: var seq[(string, Version)], options: Options, output: var string, solvedPkgs: var seq[SolvedPackage], nimBin: Option[string]): HashSet[PackageInfo] {.instrument.} =
+  var root: PackageMinimalInfo = rootPkg.getMinimalInfo(options)
+  root.isRoot = true
+
+  # Try local solve first: if installed packages satisfy all constraints,
+  # use them without fetching newer versions. Skip for upgrade/lock which
+  # explicitly want fresh resolution, and for minVer which must consider the
+  # full version set (installed packages are usually newer than the minimum).
+  if pkgList.len > 0 and options.action.typ notin {actionUpgrade, actionLock} and
+     options.resolutionAlgorithm != raMinVer:
+    let localResult = solveLocalPackages(root, pkgList, options, output, solvedPkgs, nimBin)
+    if localResult.len > 0 or solvedPkgs.len > 0:
+      return localResult
+
+  #`nimble dump` is a read-only command and must never trigger
+  # network discovery. When the local solve fails, just return — callers
+  # (getNimDir) interpret the empty result as "no nim resolved" and emit an
+  # empty nimDir, letting the langserver prompt the user to install.
+  if options.action.typ == actionDump:
+    return
+
+  var pkgVersionTable: Table[system.string, packageinfotypes.PackageVersions]
+  # Load cached package versions to skip re-fetching known packages
+  pkgVersionTable = cacheToPackageVersionTable(options)
+  pkgVersionTable[root.name] = PackageVersions(pkgName: root.name, versions: @[root])
+
+  let discoveredVersions = waitFor collectAllVersions(root, options, downloadMinimalPackage, pkgList.mapIt(it.getMinimalInfo(options)), nimBin)
+  for pkgName, pkgVersions in discoveredVersions:
+    if pkgName notin pkgVersionTable:
+      pkgVersionTable[pkgName] = pkgVersions
+    else:
+      for ver in pkgVersions.versions:
+        pkgVersionTable[pkgName].versions.addVersionUnique ver
+
+  pkgVersionTable.normalizeRequirements(options)
+  pkgVersionTable.normalizeSpecialVersions(options)
+
+  options.satResult.pkgVersionTable = pkgVersionTable
+  solvedPkgs = pkgVersionTable.getSolvedPackages(output, options).topologicalSort()
+  solvedPkgs.postProcessSolvedPkgs(options, nimBin)
+  
+  let systemNimCompatible = solvedPkgs.isSystemNimCompatible(options, getNimVersionFromBin(nimBin.getNimBin))
+  # echo "DEBUG: SolvedPkgs after post processing: ", solvedPkgs.mapIt(it.pkgName & " " & $it.version).join(", ")
+  # echo "ACTION IS ", options.action.typ
+  for solvedPkg in solvedPkgs:
+    if solvedPkg.pkgName == root.name: continue    
+    var foundInList = false
+    let canUseAny = solvedPkg.areAllReqAny()
+    for pkgInfo in pkgList:
+      let specialVersions = if pkgInfo.metadata.specialVersions.len > 1: pkgInfo.metadata.specialVersions.toSeq()[1..^1] else: @[]
+      let isSpecial = specialVersions.len > 0
+      if (cmpIgnoreCase(pkgInfo.basicInfo.name, solvedPkg.pkgName) == 0 or cmpIgnoreCase(pkgInfo.metadata.url, solvedPkg.pkgName) == 0) and 
+        (pkgInfo.basicInfo.version == solvedPkg.version and (not isSpecial or canUseAny) or solvedPkg.version in specialVersions) and
+        #only add one (we could fall into adding two if there are multiple special versiosn in the package list and we can add any). 
+        #But we still allow it on upgrade as they are post proccessed in a later stage
+          ((options.action.typ in {actionLock}) or #For lock the result is cleaned in the lock proc that handles the pass
+            (result.toSeq.filterIt(cmpIgnoreCase(it.basicInfo.name, solvedPkg.pkgName) == 0 or 
+            cmpIgnoreCase(it.metadata.url, solvedPkg.pkgName) == 0).len == 0 or 
+            options.action.typ in {actionUpgrade})): 
+          result.incl pkgInfo
+          foundInList = true
+    if not foundInList:
+      # displayInfo(&"Coudlnt find {solvedPkg.pkgName}", priority = HighPriority)
+      if solvedPkg.pkgName.isNim and systemNimCompatible:
+        continue #Skips systemNim
+      pkgsToInstall.addUnique((solvedPkg.pkgName, solvedPkg.version))
+      
+    # echo "Packages in result: ", result.mapIt(it.basicInfo.name & " " & $it.basicInfo.version & " " & $it.metaData.vcsRevision).join(", ")
+
+
+proc getPackageInfo*(name: string, pkgs: seq[PackageInfo], version: Option[Version] = none(Version)): Option[PackageInfo] =
+    for pkg in pkgs:
+      if cmpIgnoreCase(pkg.basicInfo.name, name) == 0 or cmpIgnoreCase(pkg.metadata.url, name) == 0:
+        if version.isSome:
+          if pkg.basicInfo.version == version.get:
+            return some pkg
+        else: #No version passed over first match
+          return some pkg
+
+proc getPkgVersionTable*(pkgInfo: PackageInfo, pkgList: seq[PackageInfo], options: Options, nimBin: Option[string]): Table[string, PackageVersions] =
+  # Load cached package versions to skip re-fetching known packages
+  result = cacheToPackageVersionTable(options)
+  var root = pkgInfo.getMinimalInfo(options)
+  root.isRoot = true
+  result[root.name] = PackageVersions(pkgName: root.name, versions: @[root])
+  let discoveredVersions = waitFor collectAllVersions(root, options, downloadMinimalPackage, pkgList.mapIt(it.getMinimalInfo(options)), nimBin)
+  for pkgName, pkgVersions in discoveredVersions:
+    if not result.hasKey(pkgName):
+      result[pkgName] = pkgVersions
+    else:
+      for ver in pkgVersions.versions:
+        result[pkgName].versions.addVersionUnique ver
+
+
+const maxPkgNameDisplayWidth = 40  # Cap package name width
+const maxVersionDisplayWidth = 10  # Cap version width
+
+proc formatPkgName(pkgName: string, maxWidth = maxPkgNameDisplayWidth): string =
+  result = pkgName
+  if result.startsWith("https:"):
+    let parts = result.split('/')
+    result = parts[^1]
+  # Handle git repo names with extension
+  if result.endsWith(".git"):
+    result = result[0..^5]  # Remove .git suffix
+  
+  # Truncate if still too long
+  if result.len > maxWidth - 3:
+    result = result[0..<(maxWidth - 3)] & "..."
+
+proc dumpSolvedPackages*(pkgInfo: PackageInfo, pkgList: seq[PackageInfo], options: Options, nimBin: Option[string]) =
+  var pkgToInstall: seq[(string, Version)] = @[]
+  var output = ""
+  var solvedPkgs: seq[SolvedPackage] = @[]
+  discard solvePackages(pkgInfo, pkgList, pkgToInstall, options, output, solvedPkgs, nimBin)
+
+  echo "PACKAGE".alignLeft(maxPkgNameDisplayWidth), "VERSION".alignLeft(maxVersionDisplayWidth), "REQUIREMENTS"
+  echo "-".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 4)
+  
+  # Sort packages alphabetically
+  var sortedPackages = solvedPkgs
+  sortedPackages.sort(proc(a, b: SolvedPackage): int =
+    result = cmp(a.pkgName, b.pkgName)
+    if result == 0:
+      result = cmp(a.version, b.version)
+  )
+  
+  # Find the pkgInfo package in the solved packages and move it to the front
+  for i, pkg in sortedPackages:
+    if pkg.pkgName == pkgInfo.basicInfo.name:
+      let rootPkg = sortedPackages[i]
+      sortedPackages.delete(i)
+      sortedPackages.insert(rootPkg, 0)
+      break
+  
+  # Display each package
+  for i, pkg in sortedPackages:
+    var displayName = formatPkgName(pkg.pkgName)
+    
+    # Mark root package with an asterisk (either it's the first package after sorting, or it's pkgInfo)
+    let rootMarker = if pkg.pkgName == pkgInfo.basicInfo.name: "*" else: " "
+    
+    # Format requirements
+    var reqStr = ""
+    for i, req in pkg.requirements:
+      if i > 0: reqStr.add ", "
+      
+      var reqName = formatPkgName(req.name)
+      reqStr.add reqName
+      if req.ver.kind != verAny:
+        reqStr.add " " & $req.ver
+    
+    # Display package line
+    echo rootMarker, " ", 
+         displayName.alignLeft(maxPkgNameDisplayWidth - 1), 
+         $pkg.version.version.alignLeft(maxVersionDisplayWidth), 
+         if reqStr.len > 0: reqStr.splitLines()[0] else: ""
+    
+    # If requirements were long, display them on additional indented lines
+    if reqStr.len > 0 and (reqStr.contains('\n') or reqStr.len > 80):
+      let lines = reqStr.split(", ")
+      var currentLine = ""
+      for i, req in lines:
+        if currentLine.len + req.len + 2 > 80:  # +2 for ", "
+          if currentLine.len > 0:
+            echo " ".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 3), currentLine
+          currentLine = req
+        else:
+          if currentLine.len > 0:
+            currentLine.add ", "
+          currentLine.add req
+      
+      if currentLine.len > 0:
+        echo " ".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 3), currentLine
+    
+    # Show reverse dependencies indented underneath - UPDATED to group by package name
+    if pkg.reverseDependencies.len > 0:
+      var depStr = "Required by: "
+      
+      # Group dependencies by package name
+      var depGroups = initTable[string, seq[Version]]()
+      for revDep in pkg.reverseDependencies:
+        var depName = revDep[0].formatPkgName()
+        
+        if not depGroups.hasKey(depName):
+          depGroups[depName] = @[]
+        depGroups[depName].add(revDep[1])
+      
+      var depNames = toSeq(depGroups.keys)
+      depNames.sort()
+      
+      # Format each dependency group
+      var currentLine = depStr
+      var lineLen = depStr.len
+      
+      for i, depName in depNames:
+        var versions = depGroups[depName]
+        
+        # Sort versions in descending order
+        versions.sort(proc(a, b: Version): int = 
+          if a > b: -1
+          elif a < b: 1
+          else: 0
+        )
+        
+        # Format versions as a compact list
+        var versionStr = ""
+        if versions.len == 1:
+          versionStr = $versions[0].version
+        else:
+          versionStr = "v(" & versions.mapIt($it.version).join(", ") & ")"
+        
+        let depEntry = depName & " " & versionStr
+        
+        if i > 0:
+          if lineLen + 2 + depEntry.len > 80:
+            echo " ".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 3), currentLine
+            currentLine = "            " & depEntry
+            lineLen = 12 + depEntry.len
+          else:
+            currentLine.add ", " & depEntry
+            lineLen += 2 + depEntry.len
+        else:
+          currentLine.add depEntry
+          lineLen += depEntry.len
+      
+      echo " ".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 3), currentLine
+
+proc dumpPackageVersionTable*(pkg: PackageInfo, pkgVersionTable: Table[string, PackageVersions], options: Options, nimBin: Option[string]) =
+  # Display header
+  echo "PACKAGE".alignLeft(maxPkgNameDisplayWidth), "VERSION".alignLeft(maxVersionDisplayWidth), "REQUIREMENTS"
+  echo "-".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 4)
+  
+  var sortedPackages = toSeq(pkgVersionTable.keys)
+  sortedPackages.sort()
+  
+  if pkg.basicInfo.name in sortedPackages:
+    sortedPackages.delete(sortedPackages.find(pkg.basicInfo.name))
+    sortedPackages.insert(pkg.basicInfo.name, 0)
+  
+  # Display each package and its versions
+  for pkgName in sortedPackages:
+    let pkgVersions = pkgVersionTable[pkgName]
+    var isFirstVersion = true
+    
+    # Sort versions in descending order (newest first)
+    var sortedVersions = pkgVersions.versions
+    sortedVersions.sort(proc(a, b: PackageMinimalInfo): int = 
+      if a.version > b.version: -1
+      elif a.version < b.version: 1
+      else: 0
+    )
+    
+    for version in sortedVersions:
+      # Format package name - extract repo name for GitHub URLs
+      var displayName = formatPkgName(pkgName)
+      
+      # Only show package name for first version
+      let name = if isFirstVersion: displayName else: ""
+      let rootMarker = if version.isRoot: "*" else: " "
+      
+      # Format requirements
+      var reqStr = ""
+      for i, req in version.requires:
+        if i > 0: reqStr.add ", "
+        
+        var reqName = formatPkgName(req.name)
+        
+        reqStr.add reqName
+        if req.ver.kind != verAny:
+          reqStr.add " " & $req.ver
+      
+      # Display version line
+      echo rootMarker, " ", 
+           name.alignLeft(maxPkgNameDisplayWidth - 1), 
+           $version.version.version.alignLeft(maxVersionDisplayWidth), 
+           if reqStr.len > 0: reqStr.splitLines()[0] else: ""
+      
+      # If requirements were long, display them on additional indented lines
+      if reqStr.len > 0 and (reqStr.contains('\n') or reqStr.len > 80):
+        let lines = reqStr.split(", ")
+        var currentLine = ""
+        for i, req in lines:
+          if currentLine.len + req.len + 2 > 80:  # +2 for ", "
+            if currentLine.len > 0:
+              echo " ".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 3), currentLine
+            currentLine = req
+          else:
+            if currentLine.len > 0:
+              currentLine.add ", "
+            currentLine.add req
+        
+        if currentLine.len > 0:
+          echo " ".repeat(maxPkgNameDisplayWidth + maxVersionDisplayWidth + 3), currentLine
+      
+      isFirstVersion = false
+
+proc dumpPackageVersionTable*(pkg: PackageInfo, pkgList: seq[PackageInfo], options: Options, nimBin: Option[string]) =
+  let pkgVersionTable = getPkgVersionTable(pkg, pkgList, options, nimBin)
+  dumpPackageVersionTable(pkg, pkgVersionTable, options, nimBin)
+
+proc debugSATResult*(options: Options, calledFrom: string) =
+  let satResult = options.satResult
+  let color = "\e[32m"
+  let reset = "\e[0m"
+  echo "=== DEBUG SAT RESULT ==="
+  echo "Called from: ", calledFrom
+  echo "--------------------------------"
+  echo color, "Pass: ", reset, satResult.pass
+  if satResult.nimResolved.pkg.isSome:
+    echo color, "Selected Nim: ", reset, satResult.nimResolved.pkg.get.basicInfo.name, " ", satResult.nimResolved.version
+  else:
+    echo "No Nim selected"
+  echo color, "Bootstrap Nim: ", reset, "isSet: ", satResult.bootstrapNim.nimResolved.pkg.isSome, " version: ", satResult.bootstrapNim.nimResolved.version
+
+  let pkgsWithErrors = satResult.pkgs.toSeq.filterIt(it.declarativeParserErrors.len > 0)
+  if pkgsWithErrors.len > 0:
+    echo color, "Declarative parser errors: ", reset
+    for pkg in pkgsWithErrors:
+      echo "  ", pkg.basicInfo.name, " ", pkg.basicInfo.version, ": ", pkg.declarativeParserErrors
+
+  if satResult.rootPackage.hasLockFile(options):
+    echo "Root package has lock file: ", satResult.rootPackage.myPath.parentDir() / "nimble.lock"
+  else:
+    echo "Root package does not have lock file"
+  echo color, "Root package: ", reset, satResult.rootPackage.basicInfo.name, " ", satResult.rootPackage.basicInfo.version, " ", satResult.rootPackage.myPath
+  echo color, "Root requires: ", reset, satResult.rootPackage.requires.mapIt(it.name & " " & $it.ver)
+  echo color, "Solved packages: ", reset, satResult.solvedPkgs.mapIt(it.pkgName & " " & $it.version & " " & $it.deps.mapIt(it.pkgName))
+  echo color, "Solution as Packages Info: ", reset, satResult.pkgs.mapIt(it.basicInfo.name & " " & $it.basicInfo.version)
+  if options.action.typ == actionUpgrade:
+    echo color, "Upgrade versions: ", reset, options.action.packages.mapIt(it.name & " " & $it.ver)
+    echo color, "RESULT REVISIONS ", reset, satResult.pkgs.mapIt(it.basicInfo.name & " " & $it.metaData.vcsRevision)
+    echo color, "PKG LIST REVISIONS ", reset, satResult.pkgList.mapIt(it.basicInfo.name & " " & $it.metaData.vcsRevision)
+  echo color, "Packages to install: ", reset, satResult.pkgsToInstall
+  echo color, "Installed pkgs: ", reset, satResult.pkgs.mapIt(it.basicInfo.name)
+  echo color, "Build pkgs: ", reset, satResult.buildPkgs.mapIt(it.basicInfo.name)
+  echo color, "Packages url: ", reset, satResult.pkgs.mapIt(it.metaData.url)
+  echo color, "Package list: ", reset, satResult.pkgList.mapIt(it.basicInfo.name)
+  echo color, "PkgList path: ", reset, satResult.pkgList.mapIt(it.myPath.parentDir)
+  echo color, "Nimbledir: ", reset, options.getNimbleDir()
+  echo color, "Nimble Action: ", reset, options.action.typ
+  if options.action.typ == actionDevelop:
+    echo color, "Path: ", reset, options.action.packages.mapIt(it.name)
+    echo color, "Dev actions: ", reset, options.action.devActions.mapIt(it.actionType)
+    echo color, "Dependencies: ", reset, options.action.packages.mapIt(it.name)
+    for devAction in options.action.devActions:
+      echo color, "Dev action: ", reset, devAction.actionType
+      echo color, "Argument: ", reset, devAction.argument
+  echo "--------------------------------"
+
+proc getSolvedPkg*(satResult: SATResult, pkgInfo: PackageInfo): SolvedPackage =
+  for solvedPkg in satResult.solvedPkgs:
+    if pkgInfo.basicInfo.name.toLowerAscii() == solvedPkg.pkgName.toLowerAscii(): #No need to check version as they should match by design
+      return solvedPkg
+  raise newNimbleError[NimbleError]("Package not found in solution: " & $pkgInfo.basicInfo.name & " " & $pkgInfo.basicInfo.version)
+
+proc enableFeatures*(rootPackage: var PackageInfo, options: var Options) =
+  for feature in options.features:
+    if feature in rootPackage.features:
+      rootPackage.requires &= rootPackage.features[feature]
+  for pkgName, activeFeatures in rootPackage.activeFeatures:
+    var resolvedName = pkgName[0]
+    if resolvedName.isFileURL:
+      resolvedName = extractFilePathFromURL(resolvedName).lastPathPart
+    appendGloballyActiveFeatures(resolvedName, activeFeatures)
+    # Add the feature's requires directly to the root package so the SAT solver
+    # always resolves them, regardless of which version of the dependency is picked
+    for pkg in options.filePathPkgs:
+      if cmpIgnoreCase(pkg.basicInfo.name, resolvedName) == 0:
+        for feature in activeFeatures:
+          if feature in pkg.features:
+            rootPackage.requires &= pkg.features[feature]
+        break
+
+  #If root is a development package, we need to activate it as well:
+  if rootPackage.isTopLevel(options) and ("dev" in rootPackage.features or "patch" in rootPackage.features):
+    if "dev" in rootPackage.features:
+      rootPackage.requires &= rootPackage.features["dev"]
+      appendGloballyActiveFeatures(rootPackage.basicInfo.name, @["dev"])
+    if "patch" in rootPackage.features:
+      rootPackage.requires &= rootPackage.features["patch"]
+      appendGloballyActiveFeatures(rootPackage.basicInfo.name, @["patch"])
+
+proc getSolvedPkgFromInstalledPkgs*(satResult: SATResult, solvedPkg: SolvedPackage, options: Options, vcsRevision: Sha1Hash = notSetSha1Hash): Option[PackageInfo] =
+  for pkg in satResult.pkgList:
+    if pkg.basicInfo.name == solvedPkg.pkgName and pkg.basicInfo.version == solvedPkg.version:
+      # If vcsRevision is specified (from lock file), also check that it matches
+      if vcsRevision != notSetSha1Hash and pkg.metaData.vcsRevision != vcsRevision:
+        continue
+      return some(pkg)
+  return none(PackageInfo)
+
+proc solveLockFileDeps*(satResult: var SATResult, pkgList: seq[PackageInfo], options: Options, nimBin: Option[string]) =
+  let lockFile = options.lockFile(satResult.rootPackage.myPath.parentDir())
+  let currentRequires = satResult.rootPackage.requires
+  var existingRequires = newSeq[(string, Version)]()
+  for name, dep in lockFile.getLockedDependencies.lockedDepsFor(options):
+    existingRequires.add((name, dep.version))
+
+  # Check for new requirements not in lock file
+  var shouldSolve = false
+  # Collect the names of packages being explicitly upgraded so we can skip them
+  # in the shouldSolve check. When upgrading, changed requirements for the
+  # upgraded packages are expected and should not trigger a full re-solve.
+  var upgradePkgNames: seq[string]
+  if options.action.typ == actionUpgrade:
+    for pkg in options.action.packages:
+      upgradePkgNames.add(pkg.name.resolveAlias(options).toLowerAscii())
+  for current in currentRequires:
+    let currentName = current.name.resolveAlias(options).toLowerAscii()
+    # Skip packages being explicitly upgraded — their requirements are expected to change
+    if currentName in upgradePkgNames:
+      continue
+    var found = false
+    for existing in existingRequires:
+      let existingName = existing[0].resolveAlias(options).toLowerAscii()
+      if currentName == existingName and existing[1].withinRange(current.ver):
+        found = true
+        break
+    if not found:
+      if current.name.isNim:
+        #ignore if nim wasnt present in the lock file as by default we dont save nim in the lock file
+        if not existingRequires.anyIt(it[0].isNim):
+          continue
+      shouldSolve = true
+      break
+
+  # No-arg `nimble upgrade` = upgrade-all: re-solve the whole graph to the newest
+  # compatible versions. The incremental actionUpgrade branch below only bumps the
+  # named packages and keeps the rest locked, which is the wrong model here, so force
+  # the full fresh solve. (The install-preferring local solve in solvePackages is
+  # already skipped for actionUpgrade, so this resolves to newest.)
+  if options.action.typ == actionUpgrade and options.action.packages.len == 0:
+    shouldSolve = true
+
+  var pkgListDecl: seq[PackageInfo]
+  for pkg in pkgList:
+    try:
+      pkgListDecl.add(pkg.toRequiresInfo(options, nimBin))
+    except BabelPackageError:
+      discard # babel packages are unsupported — skip them, warning already displayed
+
+  # Skip the re-solve when running outside a project dir.
+  if not options.thereIsNimbleFile:
+    shouldSolve = false
+
+  satResult.pkgList = pkgListDecl.toHashSet()
+  if shouldSolve:
+    # Create fresh package list and solve ALL requirements
+    satResult.pkgs = solvePackages(
+      satResult.rootPackage,
+      pkgListDecl,
+      satResult.pkgsToInstall,
+      options,
+      satResult.output,
+      satResult.solvedPkgs,
+      nimBin
+    )
+    if satResult.solvedPkgs.len == 0:
+      displayError(satResult.output)
+      raise newNimbleError[NimbleError]("Couldn't find a solution for the packages.")
+  elif options.action.typ == actionUpgrade:
+    #[
+    Retrocompatibility (goes against SAT in some edge cases)
+    When upgrading dep1: Only dep1 should change, dep2 should stay at it is
+    We also need to check if the upgraded version adds or removes any other deps.
+    ]#
+    for name, dep in lockFile.getLockedDependencies.lockedDepsFor(options):
+      if name.isNim: continue
+      # Populate requirements from lock file dependencies to preserve them
+      let requirements = dep.dependencies.mapIt((name: it, ver: VersionRange(kind: verAny)))
+      let solvedPkg = SolvedPackage(pkgName: name, version: dep.version, requirements: requirements)
+      if options.action.typ == actionUpgrade:
+        if solvedPkg.pkgName in satResult.solvedPkgs.mapIt(it.pkgName):
+          satResult.solvedPkgs = satResult.solvedPkgs.filterIt(it.pkgName != name)
+          satResult.pkgs = satResult.pkgs.toSeq.filterIt(it.basicInfo.name != name).toHashSet()
+        var addedUpgradePkg = false
+        for upgradePkg in options.action.packages:
+          if upgradePkg.name == name:
+            if upgradePkg.ver.kind == verSpecial:
+              satResult.pkgsToInstall.add((name, upgradePkg.ver.spe))
+            # For verAny (no version specified), the temp SAT solve below
+            # will determine the correct version to install.
+            addedUpgradePkg = true
+        if not addedUpgradePkg:
+          for pkg in pkgListDecl.toHashSet():
+            if pkg.basicInfo.name == name and pkg.basicInfo.version == dep.version and pkg.metaData.vcsRevision == dep.vcsRevision:
+              satResult.pkgs.incl(pkg)
+              break
+        satResult.solvedPkgs.add(solvedPkg)
+      var pkgListDecl = pkgListDecl
+      for upgradePkg in options.action.packages:
+        for pkg in pkgList:
+          if pkg.basicInfo.name == upgradePkg.name:
+            pkgListDecl = pkgListDecl.filterIt(it.name != upgradePkg.name)
+            for req in satResult.rootPackage.requires.mitems:
+              if req.name == upgradePkg.name:
+                req.ver = upgradePkg.ver
+                break
+            break
+
+      var tempSatResult = initSATResult(satResult.pass)
+      var newPkgsToInstall = newSeq[(string, Version)]()
+      discard solvePackages(
+            satResult.rootPackage,
+            pkgListDecl,
+            newPkgsToInstall,
+            options,
+            tempSatResult.output,
+            tempSatResult.solvedPkgs,
+            nimBin
+          )
+      for newPkgToInstall in newPkgsToInstall:
+        if newPkgToInstall[0] notin satResult.pkgsToInstall.mapIt(it[0]):
+          satResult.pkgsToInstall.add(newPkgToInstall)
+      for solvedPkg in tempSatResult.solvedPkgs:
+        if solvedPkg.pkgName notin satResult.solvedPkgs.mapIt(it.pkgName):
+          satResult.solvedPkgs.add(solvedPkg)
+
+      for upgradePkg in options.action.packages:
+        satResult.pkgs = satResult.pkgs.toSeq.filterIt(it.basicInfo.name != upgradePkg.name).toHashSet()
+
+      var actuallyNeededDeps = initHashSet[string]()
+      for solvedPkg in tempSatResult.solvedPkgs:
+        actuallyNeededDeps.incl(solvedPkg.pkgName)
+      for upgradePkg in options.action.packages:
+        actuallyNeededDeps.incl(upgradePkg.name)
+
+      satResult.solvedPkgs = satResult.solvedPkgs.filterIt(
+        it.pkgName in actuallyNeededDeps or it.pkgName == satResult.rootPackage.basicInfo.name
+      )
+      satResult.pkgs = satResult.pkgs.toSeq.filterIt(
+        it.basicInfo.name in actuallyNeededDeps or it.basicInfo.name == satResult.rootPackage.basicInfo.name
+      ).toHashSet()
+      satResult.pkgsToInstall = satResult.pkgsToInstall.filterIt(
+        it[0] in actuallyNeededDeps
+      )
+
+      validateUpgradeCompat(satResult, satResult.solvedPkgs,
+        tempSatResult.solvedPkgs, pkgListDecl, options)
+
+  else:
+    # No new requirements and not upgrading
+    satResult.solvedPkgs = satResult.solvedPkgs.filterIt(not it.pkgName.isNim)
+    satResult.pkgsToInstall = @[]
+    satResult.pkgs.clear()
+    for name, dep in lockFile.getLockedDependencies.lockedDepsFor(options):
+      let requirements = dep.dependencies.mapIt((name: it, ver: VersionRange(kind: verAny)))
+      let solvedPkg = SolvedPackage(pkgName: name, version: dep.version, requirements: requirements)
+      satResult.solvedPkgs.add(solvedPkg)
+      options.satResult.lockFileVcsRevisions[name] = dep.vcsRevision
+      if name.isNim: continue
+      let depInfo = satResult.getSolvedPkgFromInstalledPkgs(solvedPkg, options, dep.vcsRevision)
+      if depInfo.isSome:
+        satResult.pkgs.incl(depInfo.get)
+      else:
+        satResult.pkgsToInstall.add((name, dep.version))
+
+proc solutionToFullInfo*(satResult: SATResult, options: var Options, nimBin: Option[string]) {.instrument.} =
+  if satResult.rootPackage.infoKind != pikFull and not satResult.rootPackage.basicInfo.name.isNim:
+    satResult.rootPackage = getPkgInfo(satResult.rootPackage.getNimbleFileDir, options, nimBin = nimBin).toRequiresInfo(options, nimBin = nimBin)
+    satResult.rootPackage.enableFeatures(options)

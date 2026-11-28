@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROMETHEUS — 唯讀證據觀測台</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#111823; --panel2:#0e141d; --line:#22303f;
+    --fg:#dbe6f2; --dim:#8fa3b8; --faint:#5f7488;
+    --verified:#2ecc8f; --gap:#e6b450; --blocked:#ef6b6b; --unverified:#7f93a8;
+    --accent:#5aa9e6; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--fg);
+    font:14px/1.55 system-ui,-apple-system,"Segoe UI","Noto Sans TC",sans-serif}
+  body{padding:16px 18px 48px;max-width:1500px;margin:0 auto}
+  a{color:var(--accent)}
+  h1,h2,h3{margin:0;font-weight:650;letter-spacing:.01em}
+  h1{font-size:18px}
+  h2{font-size:14px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
+  h3{font-size:13px;color:var(--dim)}
+  .mono{font-family:var(--mono)}
+  .muted{color:var(--dim)}
+  .faint{color:var(--faint)}
+  .small{font-size:12px}
+  header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;
+    justify-content:space-between;margin-bottom:14px}
+  .brand{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+  .brand .tag{font-family:var(--mono);font-size:11px;color:var(--faint);
+    border:1px solid var(--line);border-radius:99px;padding:2px 8px}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .chip{font-family:var(--mono);font-size:11px;border:1px solid var(--line);
+    background:var(--panel2);border-radius:99px;padding:3px 9px;color:var(--dim)}
+  .chip.alert{border-color:var(--blocked);color:var(--blocked)}
+  .chip.warn{border-color:var(--gap);color:var(--gap)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+    padding:14px 16px;margin-bottom:14px}
+  .panel-head{display:flex;justify-content:space-between;gap:12px;
+    align-items:center;margin-bottom:10px;flex-wrap:wrap}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;font-size:12.5px;background:#1a2635;color:var(--fg);
+    border:1px solid var(--line);border-radius:7px;padding:6px 10px;cursor:pointer}
+  button:hover{border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:#17324a;border-color:#2c5d86}
+  button.danger{background:#3a1d1d;border-color:#6b3434}
+  input[type=text],textarea,select{font:inherit;background:var(--panel2);
+    color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 9px}
+  textarea{width:100%;min-height:64px;resize:vertical;font-family:var(--mono);
+    font-size:12.5px}
+  label.inline{display:flex;gap:6px;align-items:center;font-size:12.5px;
+    color:var(--dim)}
+  .banner{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;
+    border-left:5px solid var(--unverified)}
+  .banner.verified{border-left-color:var(--verified)}
+  .banner.gap{border-left-color:var(--gap)}
+  .banner.blocked{border-left-color:var(--blocked)}
+  .banner.unverified{border-left-color:var(--unverified)}
+  .badge{font-family:var(--mono);font-size:19px;font-weight:700;
+    letter-spacing:.06em;padding:6px 14px;border-radius:8px;
+    border:1px solid currentColor}
+  .badge.verified{color:var(--verified)}
+  .badge.gap{color:var(--gap)}
+  .badge.blocked{color:var(--blocked)}
+  .badge.unverified{color:var(--unverified)}
+  .violation{width:100%;border:1px solid var(--blocked);border-radius:8px;
+    background:#2a1414;color:#ffc9c9;padding:8px 10px;font-size:12.5px}
+  ul.reasons{margin:6px 0 0;padding-left:18px}
+  ul.reasons li{font-family:var(--mono);font-size:12.5px;color:#e7d7b4;
+    word-break:break-word}
+  .grid{display:grid;gap:14px}
+  .grid.two{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+  .grid.three{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+  .kv{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;
+    font-size:12.5px}
+  .kv dt{color:var(--faint)}
+  .kv dd{margin:0;font-family:var(--mono);word-break:break-all}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);
+    vertical-align:top}
+  th{color:var(--faint);font-weight:600;font-size:11px;text-transform:uppercase;
+    letter-spacing:.06em}
+  td.mono,.mono{font-family:var(--mono)}
+  .state{font-family:var(--mono);font-size:11px;border-radius:99px;
+    padding:1px 7px;border:1px solid currentColor}
+  .state.verified,.state.ran{color:var(--verified)}
+  .state.blocked,.state.failed,.state.unavailable,.state.refused,
+  .state.error{color:var(--blocked)}
+  .state.gap,.state.unknown{color:var(--gap)}
+  .state.released,.state.running,.state.suspended{color:var(--unverified)}
+  .pill{display:inline-block;font-family:var(--mono);font-size:11px;
+    border:1px solid var(--line);border-radius:5px;padding:1px 6px;
+    margin:2px 4px 2px 0;color:var(--dim);background:var(--panel2)}
+  .pill.bad{border-color:#6b3434;color:#f0a5a5}
+  .pill.warn{border-color:#5c4a1f;color:var(--gap)}
+  .empty{color:var(--faint);font-size:12.5px;padding:8px 0}
+  .filters{display:flex;gap:6px;flex-wrap:wrap}
+  .filters button.on{border-color:var(--accent);color:#fff;background:#17324a}
+  pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+    padding:10px;margin:0;max-height:340px;overflow:auto;white-space:pre-wrap;
+    word-break:break-word;font-family:var(--mono);font-size:12px;color:#c6d4e4}
+  .digest{display:grid;grid-template-columns:150px 1fr auto;gap:8px;
+    align-items:center;padding:5px 0;border-bottom:1px dashed var(--line)}
+  .digest:last-child{border-bottom:0}
+  .digest code{font-family:var(--mono);font-size:12px;word-break:break-all;
+    color:#bcd3ea}
+  .gapcard{border:1px solid var(--line);border-radius:8px;padding:10px 12px;
+    background:var(--panel2)}
+  .gapcard .id{font-family:var(--mono);font-size:12px;color:var(--gap);
+    font-weight:700}
+  .gapcard p{margin:5px 0 0;font-size:12.5px;color:var(--dim)}
+  .jobline{font-family:var(--mono);font-size:12px;color:var(--dim);
+    margin-top:8px;word-break:break-all}
+  .loglist{max-height:220px;overflow:auto;border:1px solid var(--line);
+    border-radius:8px}
+  .loglist button{display:flex;justify-content:space-between;gap:10px;width:100%;
+    border:0;border-bottom:1px solid var(--line);border-radius:0;
+    text-align:left;background:transparent}
+  .loglist button:hover{background:#16202d}
+  .loglist .meta{color:var(--faint);font-family:var(--mono);font-size:11px;
+    white-space:nowrap}
+  footer{margin-top:10px;color:var(--faint);font-size:11.5px;line-height:1.7}
+  .sep{height:1px;background:var(--line);margin:12px 0}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>PROMETHEUS</h1>
+    <span class="tag">唯讀證據觀測台 · observation/1</span>
+    <span class="tag">Zero LLM · Zero API · Offline</span>
+  </div>
+  <div class="chips" id="hostChips">
+    <span class="chip">尚未讀取快照</span>
+  </div>
+</header>
+
+<!-- 1. ACTION & CONTROL BAR -->
+<section class="panel">
+  <div class="panel-head">
+    <h2>執行與控制</h2>
+    <div class="row">
+      <button id="btnReload" class="primary">Reload Observation</button>
+      <label class="inline"><input type="checkbox" id="autoRefresh"> Auto Refresh (5s)</label>
+    </div>
+  </div>
+
+  <textarea id="nlText" spellcheck="false"
+    placeholder="輸入需求文字（Nim 語言層接受的英文／中文規範，例如：The latency must be at most 200 ms. ...）"></textarea>
+  <div class="row" style="margin-top:8px">
+    <label class="inline">Mode
+      <select id="mode">
+        <option value="reason">reason（語言→IR→雙引擎→閘門）</option>
+        <option value="synth">synth（真編譯＋差分測試）</option>
+        <option value="repair">repair（真 locate／patch／rollback）</option>
+      </select>
+    </label>
+    <label class="inline">Engine policy
+      <select id="policy">
+        <option value="default">DEFAULT / BOTH（require-both, 2）</option>
+        <option value="z3-only">Z3_ONLY（真實單引擎→降級 gap）</option>
+        <option value="prolog-only">PROLOG_ONLY（真實單引擎→降級 gap）</option>
+      </select>
+    </label>
+    <button id="btnSample">Load Sample</button>
+    <button id="btnClear">Clear</button>
+    <button id="btnRunPipe" class="primary">Run Pipeline</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button id="btnP5">Run P5 Suites</button>
+    <button id="btnRegress">Run Regression</button>
+    <span class="faint small">回歸與 P5 都是真的編譯／執行，會花數十秒到數分鐘；同一時間只允許一個工作。</span>
+  </div>
+  <div class="jobline" id="jobLine">沒有進行中的工作。</div>
+  <pre id="jobLog" class="hidden" style="margin-top:8px"></pre>
+</section>
+
+<!-- 2. OVERALL & GATE VERDICT -->
+<section class="panel banner unverified" id="banner">
+  <div>
+    <div class="badge unverified" id="overallBadge">unverified</div>
+    <div class="faint small" id="overallNote" style="margin-top:6px">尚未載入觀測快照</div>
+  </div>
+  <div style="flex:1 1 420px;min-width:260px">
+    <h3>reasons（逐條照登，不修飾）</h3>
+    <ul class="reasons" id="reasonList"><li>no-observation-snapshot</li></ul>
+  </div>
+  <div style="flex:1 1 300px;min-width:250px" id="bannerMeta"></div>
+  <div class="violation hidden" id="violation"></div>
+</section>
+
+<main class="grid two">
+  <!-- 3. TASKS -->
+  <section class="panel" style="grid-column:1/-1">
+    <div class="panel-head">
+      <h2>任務與排程（machineTasks）</h2>
+      <div class="filters" id="taskFilters">
+        <button data-f="ALL" class="on">ALL</button>
+        <button data-f="verified">VERIFIED</button>
+        <button data-f="blocked">BLOCKED</button>
+        <button data-f="gap">GAP</button>
+        <button data-f="unverified">UNVERIFIED／其他</button>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>id</th><th>state</th><th>milestone</th><th>invalidated</th><th>preds</th></tr></thead>
+      <tbody id="taskBody"><tr><td colspan="5" class="empty">尚未載入</td></tr></tbody>
+    </table>
+  </section>
+
+  <!-- 4a. IR -->
+  <section class="panel">
+    <div class="panel-head"><h2>IR 規格、缺口與衝突</h2>
+      <span class="chip" id="irChip">—</span></div>
+    <dl class="kv" id="irKv"></dl>
+    <div class="sep"></div>
+    <h3>gaps</h3>
+    <div id="irGaps" class="empty">—</div>
+    <div class="sep"></div>
+    <h3>conflicts</h3>
+    <div id="irConflicts" class="empty">—</div>
+  </section>
+
+  <!-- 4b. ENGINES -->
+  <section class="panel">
+    <div class="panel-head"><h2>雙推理引擎（真程序）</h2>
+      <span class="chip" id="arbChip">—</span></div>
+    <div class="grid" id="engineCards" style="grid-template-columns:1fr">
+      <div class="empty">尚無本次執行的引擎回報。</div>
+    </div>
+    <div class="sep"></div>
+    <dl class="kv" id="reqKv"></dl>
+  </section>
+
+  <!-- 4c. LEDGER -->
+  <section class="panel" style="grid-column:1/-1">
+    <div class="panel-head">
+      <h2>帳本與隔離證據</h2>
+      <div class="row">
+        <span class="chip" id="ledgerChip">—</span>
+        <button id="btnOnlyGaps">只看帶 gaps 的事件</button>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>seq</th><th>subject</th><th>kind</th><th>status</th><th>verdict</th><th>tool</th><th>exit</th><th>gaps</th></tr></thead>
+      <tbody id="ledgerBody"><tr><td colspan="8" class="empty">尚未載入</td></tr></tbody>
+    </table>
+  </section>
+
+  <!-- 5a. DIGESTS -->
+  <section class="panel">
+    <div class="panel-head"><h2>三層軌跡雜湊</h2>
+      <button id="btnCopyAll">Copy All</button></div>
+    <div id="digests"><div class="empty">—</div></div>
+    <p class="small faint" style="margin:8px 0 0">
+      TRAJ／STEPS／EVID 為平台無關的決策指紋；跨宿主因引擎可得性不同而語意不同，
+      不宣稱逐位元相同（GAP-131）。
+    </p>
+  </section>
+
+  <!-- 5b. GAP BOARD -->
+  <section class="panel">
+    <div class="panel-head"><h2>已知缺口常駐看板</h2>
+      <span class="chip warn">GAP-127～131</span></div>
+    <div class="grid" id="gapBoard" style="grid-template-columns:1fr">
+      <div class="empty">—</div>
+    </div>
+  </section>
+
+  <!-- LOGS -->
+  <section class="panel" style="grid-column:1/-1">
+    <div class="panel-head">
+      <h2>日誌與工程紀錄（唯讀）</h2>
+      <div class="row">
+        <span class="chip" id="regressChip">回歸：—</span>
+        <button id="btnLogs">Load Log List</button>
+        <button id="btnBlueprint">Open Blueprint</button>
+      </div>
+    </div>
+    <div class="grid two">
+      <div class="loglist" id="logList"></div>
+      <pre id="logPreview">選擇左側日誌，或按 Open Blueprint。</pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  本介面只呈現既有證據：<b>不重算 overall、不改寫 reasons、不美化 blocked／gap／unverified</b>。
+  「診斷」區塊（引擎回報、pipeline 自述、帳本事件）僅供追查，判定永遠取自
+  <span class="mono">prometheus.observation/1</span>。未實跑一律顯示 NOT_EXECUTED／UNVERIFIED。
+  綁定 127.0.0.1，離線可用，無外部請求。
+</footer>
+
+<script>
+"use strict";
+const UI_SCHEMA = "prometheus.ui.snapshot/1";
+const OBS_SCHEMA = "prometheus.observation/1";
+const state = { snapshot: null, lastLoadErr: null, taskFilter: "ALL",
+                job: null, jobTimer: null, onlyGaps: false };
+
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v == null ? "" : v)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+const fmtTime = (unix) => {
+  if (!unix) return "—";
+  const d = new Date(unix * 1000);
+  return d.toLocaleString();
+};
+const ageText = (unix) => {
+  if (!unix) return "—";
+  const s = Math.max(0, Math.round(Date.now() / 1000 - unix));
+  if (s < 60) return s + " 秒前";
+  if (s < 3600) return Math.round(s / 60) + " 分鐘前";
+  if (s < 86400) return Math.round(s / 3600) + " 小時前";
+  return Math.round(s / 86400) + " 天前";
+};
+
+async function api(path, opts) {
+  const res = await fetch(path, Object.assign({ cache: "no-store" }, opts || {}));
+  let body = null;
+  try { body = await res.json(); } catch (e) { body = { ok: false, reason: "bad-json", detail: String(e) }; }
+  return { status: res.status, body };
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. VERDICT — read, never recompute                                 */
+/* ------------------------------------------------------------------ */
+function verdictOf(snap) {
+  if (!snap) {
+    return { overall: "unverified", cls: "unverified",
+             reasons: ["no-observation-snapshot"],
+             note: "尚未產生快照：不得視為通過", violation: null };
+  }
+  const obs = snap.observation || {};
+  const schemaOk = snap.schema === UI_SCHEMA && obs.schema === OBS_SCHEMA;
+  if (!schemaOk) {
+    return { overall: "unverified", cls: "unverified",
+             reasons: ["schema-mismatch: ui=" + String(snap.schema) +
+                       " observation=" + String(obs.schema)],
+             note: "契約版本不符：拒絕信任 overall",
+             violation: null };
+  }
+  const allowed = ["verified", "gap", "blocked", "unverified"];
+  const raw = String(obs.overall == null ? "" : obs.overall);
+  const reasons = Array.isArray(obs.reasons) ? obs.reasons.slice() : [];
+  const overall = allowed.indexOf(raw) >= 0 ? raw : "unverified";
+  if (allowed.indexOf(raw) < 0) reasons.push("unknown-overall-value:" + raw);
+
+  // Contract contradiction is REPORTED, never silently fixed.
+  let violation = null;
+  const ledgerOk = obs.ledger && obs.ledger.verify_ok === true;
+  const gateOk = obs.gate && obs.gate.decision === "allowed";
+  if (overall === "verified" && !ledgerOk) {
+    violation = "契約矛盾：overall=verified 但 ledger.verify_ok!=true。以紅色顯示，請修核心而非信任畫面。";
+  } else if (overall === "verified" && !gateOk) {
+    violation = "契約矛盾：overall=verified 但 gate.decision!=allowed。";
+  }
+  let cls = overall;
+  if (violation) cls = "blocked";
+  const notes = {
+    verified: "依 observation/1：閘門允許、無硬衝突、無 gaps、任務全數 verified（且帳本鏈通過）",
+    gap: "依 observation/1：可執行但有已宣告缺口／降級，永不視為封板",
+    blocked: "依 observation/1：閘門或 IR 硬衝突阻擋；阻擋後不得宣稱任何通過",
+    unverified: "依 observation/1：證據鏈／任務未完成或未執行"
+  };
+  return { overall, cls, reasons, note: notes[overall], violation };
+}
+
+function renderBanner() {
+  const snap = state.snapshot;
+  const v = verdictOf(snap);
+  const banner = $("banner");
+  banner.className = "panel banner " + v.cls;
+  const badge = $("overallBadge");
+  badge.className = "badge " + v.cls;
+  badge.textContent = v.overall;
+  $("overallNote").textContent = v.note;
+
+  const list = $("reasonList");
+  if (v.reasons.length === 0) {
+    list.innerHTML = "<li>（reasons 為空：observation 未列任何阻擋／缺口）</li>";
+  } else {
+    list.innerHTML = v.reasons.map((r) => "<li>" + esc(r) + "</li>").join("");
+  }
+
+  const vio = $("violation");
+  if (v.violation) { vio.textContent = v.violation; vio.classList.remove("hidden"); }
+  else { vio.textContent = ""; vio.classList.add("hidden"); }
+
+  const obs = snap && snap.observation ? snap.observation : {};
+  const l = obs.ledger || {};
+  const g = obs.gate || {};
+  const blocks = Array.isArray(g.block_reasons) ? g.block_reasons : [];
+  $("bannerMeta").innerHTML =
+    '<dl class="kv">' +
+    "<dt>schema</dt><dd>" + esc(obs.schema || "—") + "</dd>" +
+    "<dt>ledger verify</dt><dd>" + (l.verify_ok === true ? "true" : l.verify_ok === false ? "false" : "—") + "</dd>" +
+    "<dt>ledger entries / head</dt><dd>" + esc(l.entries == null ? "—" : l.entries) + " / " + esc(l.head || "—") + "</dd>" +
+    "<dt>gate decision</dt><dd>" + esc(g.decision || "—") + "</dd>" +
+    "<dt>gate block_reasons</dt><dd>" + (blocks.length ? blocks.map(esc).join("; ") : "（無）") + "</dd>" +
+    "<dt>snapshot</dt><dd>" + esc(snap ? fmtTime(snap.generated_unix) + "（" + ageText(snap.generated_unix) + "）" : "—") + "</dd>" +
+    "</dl>";
+}
+
+/* ------------------------------------------------------------------ */
+/* Header chips                                                       */
+/* ------------------------------------------------------------------ */
+function renderHost() {
+  const snap = state.snapshot;
+  const el = $("hostChips");
+  if (!snap) {
+    el.innerHTML = '<span class="chip warn">無快照</span>';
+    return;
+  }
+  const h = snap.host || {};
+  const req = snap.request || {};
+  const obs = snap.observation || {};
+  const schemaChip = obs.schema === OBS_SCHEMA
+    ? '<span class="chip">' + esc(obs.schema) + "</span>"
+    : '<span class="chip alert">schema 不符</span>';
+  el.innerHTML = schemaChip +
+    '<span class="chip">' + esc((h.os || "?") + "/" + (h.cpu || "?")) + "</span>" +
+    '<span class="chip">mode=' + esc(req.mode || "?") + "</span>" +
+    '<span class="chip">policy=' + esc(req.policy || "?") + "</span>" +
+    '<span class="chip">required-engines=' + esc(req.required_engines == null ? "?" : req.required_engines) + "</span>";
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. Tasks                                                           */
+/* ------------------------------------------------------------------ */
+function renderTasks() {
+  const obs = state.snapshot && state.snapshot.observation ? state.snapshot.observation : null;
+  const tasks = obs && Array.isArray(obs.tasks) ? obs.tasks : [];
+  const body = $("taskBody");
+  const f = state.taskFilter;
+  const shown = tasks.filter((t) => {
+    const s = String(t.state || "");
+    if (f === "ALL") return true;
+    if (f === "verified") return s === "verified";
+    if (f === "blocked") return s === "blocked";
+    if (f === "gap") return s === "gap";
+    return s !== "verified" && s !== "blocked" && s !== "gap";
+  });
+  if (tasks.length === 0) {
+    body.innerHTML = '<tr><td colspan="5" class="empty">無 machineTasks（或尚未載入）</td></tr>';
+    return;
+  }
+  if (shown.length === 0) {
+    body.innerHTML = '<tr><td colspan="5" class="empty">此篩選下沒有任務。</td></tr>';
+    return;
+  }
+  body.innerHTML = shown.map((t) => {
+    const preds = Array.isArray(t.preds) ? t.preds : [];
+    return "<tr>" +
+      '<td class="mono">' + esc(t.id) + "</td>" +
+      '<td><span class="state ' + esc(t.state) + '">' + esc(t.state) + "</span></td>" +
+      "<td>" + (t.milestone ? "yes" : "no") + "</td>" +
+      "<td>" + (t.invalidated ? '<span class="pill bad">invalidated</span>' : "no") + "</td>" +
+      '<td class="mono small">' + (preds.length ? preds.map(esc).join(", ") : "—") + "</td>" +
+      "</tr>";
+  }).join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* 4a. IR                                                             */
+/* ------------------------------------------------------------------ */
+function renderIr() {
+  const obs = state.snapshot && state.snapshot.observation ? state.snapshot.observation : {};
+  const ir = obs.ir || {};
+  const gaps = Array.isArray(ir.gaps) ? ir.gaps : [];
+  const conflicts = Array.isArray(ir.conflicts) ? ir.conflicts : [];
+  const hard = ir.has_hard_conflicts === true;
+  const chip = $("irChip");
+  chip.textContent = hard ? "hasHardConflicts = true" : "hasHardConflicts = false";
+  chip.className = "chip" + (hard ? " alert" : "");
+  $("irKv").innerHTML =
+    "<dt>spec</dt><dd>" + esc(obs.spec || "—") + "</dd>" +
+    "<dt>has_hard_conflicts</dt><dd>" + String(hard) + "</dd>" +
+    "<dt>gaps</dt><dd>" + gaps.length + "</dd>" +
+    "<dt>conflicts</dt><dd>" + conflicts.length + "</dd>";
+  $("irGaps").innerHTML = gaps.length
+    ? gaps.map((g) => '<span class="pill warn">' + esc(g) + "</span>").join("")
+    : '<span class="empty">無 gaps</span>';
+  $("irConflicts").innerHTML = conflicts.length
+    ? conflicts.map((c) => '<span class="pill bad">' + esc(c) + "</span>").join("")
+    : '<span class="empty">無 conflicts</span>';
+}
+
+/* ------------------------------------------------------------------ */
+/* 4b. Engines                                                        */
+/* ------------------------------------------------------------------ */
+function engineStateClass(status) {
+  if (status === "ran") return "ran";
+  if (status === "unknown") return "unknown";
+  return "failed";
+}
+function renderEngines() {
+  const snap = state.snapshot;
+  const diag = snap && snap.diagnostics ? snap.diagnostics : {};
+  const engines = Array.isArray(diag.engines) ? diag.engines : [];
+  const arb = diag.arbitration || {};
+  const cards = $("engineCards");
+  if (!snap) {
+    cards.innerHTML = '<div class="empty">尚未載入快照。</div>';
+    $("arbChip").textContent = "—";
+  } else if (engines.length === 0) {
+    cards.innerHTML = '<div class="empty">本次執行沒有任何引擎回報（可能是閘門前即被阻擋）。</div>';
+    $("arbChip").textContent = "arbitration: " + (arb.outcome || "—");
+    $("arbChip").className = "chip warn";
+  } else {
+    cards.innerHTML = engines.map((e) => {
+      const gaps = Array.isArray(e.gaps) ? e.gaps : [];
+      return '<div class="gapcard">' +
+        '<div class="row" style="justify-content:space-between">' +
+        '<span class="id">' + esc(e.engine) + "</span>" +
+        '<span class="state ' + engineStateClass(e.status) + '">' + esc(e.status) + "</span></div>" +
+        '<p>verdict=<b>' + esc(e.verdict) + "</b> · evidence_seq=" + esc(e.evidence_seq) + "</p>" +
+        '<p class="mono small">' + esc(e.reason || "（無 reason）") + "</p>" +
+        (gaps.length ? '<p class="mono small">' + gaps.map(esc).join("<br>") + "</p>" : "") +
+        "</div>";
+    }).join("");
+    $("arbChip").textContent = "arbitration: " + (arb.outcome || "—") +
+      (arb.blocking ? "（blocking）" : "");
+    $("arbChip").className = "chip" +
+      (arb.outcome === "agree-sat" ? "" : arb.outcome ? " warn" : "");
+  }
+  const req = snap && snap.request ? snap.request : {};
+  $("reqKv").innerHTML =
+    "<dt>requested mode / policy</dt><dd>" + esc((req.mode || "—") + " / " + (req.policy || "—")) + "</dd>" +
+    "<dt>required engines</dt><dd>" + esc(req.required_engines == null ? "—" : req.required_engines) + "</dd>" +
+    "<dt>degraded</dt><dd>" + (diag.degraded === true ? "true（observation 已降為 gap）" : diag.degraded === false ? "false" : "—") + "</dd>" +
+    "<dt>pipeline 自述 outcome</dt><dd>" + esc(diag.pipeline_outcome || "—") + "（僅診斷，非判定）</dd>";
+}
+
+/* ------------------------------------------------------------------ */
+/* 4c. Ledger                                                         */
+/* ------------------------------------------------------------------ */
+function renderLedger() {
+  const snap = state.snapshot;
+  const obs = snap && snap.observation ? snap.observation : {};
+  const l = obs.ledger || {};
+  const chip = $("ledgerChip");
+  chip.textContent = "verify_ok=" + String(l.verify_ok) + " · entries=" + (l.entries == null ? "—" : l.entries);
+  chip.className = "chip" + (l.verify_ok === false ? " alert" : "");
+
+  const events = snap && Array.isArray(snap.ledger_events) ? snap.ledger_events : [];
+  const body = $("ledgerBody");
+  const shown = state.onlyGaps
+    ? events.filter((e) => Array.isArray(e.gaps) && e.gaps.length > 0)
+    : events;
+  if (shown.length === 0) {
+    body.innerHTML = '<tr><td colspan="8" class="empty">' +
+      (events.length ? "此篩選下沒有事件。" : "無帳本事件（或尚未載入）。") + "</td></tr>";
+    return;
+  }
+  body.innerHTML = shown.slice(-200).map((e) => {
+    const gaps = Array.isArray(e.gaps) ? e.gaps : [];
+    return "<tr>" +
+      '<td class="mono">' + esc(e.seq) + "</td>" +
+      '<td class="mono small">' + esc(e.subject) + "</td>" +
+      '<td class="mono small">' + esc(e.kind) + "</td>" +
+      '<td><span class="state ' + esc(e.status) + '">' + esc(e.status) + "</span></td>" +
+      '<td class="mono small">' + esc(e.verdict || "—") + "</td>" +
+      '<td class="mono small">' + esc(e.tool || "—") + "</td>" +
+      '<td class="mono">' + esc(e.exit_code) + "</td>" +
+      '<td class="mono small">' + (gaps.length ? gaps.map((g) => '<span class="pill warn">' + esc(g) + "</span>").join("") : "—") + "</td>" +
+      "</tr>";
+  }).join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* 5a. Digests                                                        */
+/* ------------------------------------------------------------------ */
+function renderDigests() {
+  const obs = state.snapshot && state.snapshot.observation ? state.snapshot.observation : {};
+  const t = obs.trajectory || {};
+  const rows = [
+    ["TRAJ-HASH", t.trajectory_digest],
+    ["STEPS-HASH", t.steps_digest],
+    ["EVID-HASH", t.evidence_digest]
+  ];
+  if (!state.snapshot) {
+    $("digests").innerHTML = '<div class="empty">—</div>';
+    return;
+  }
+  $("digests").innerHTML = rows.map(([label, val]) =>
+    '<div class="digest"><span class="muted small">' + label + "</span>" +
+    "<code>" + esc(val || "（未提供）") + "</code>" +
+    '<button data-copy="' + esc(val || "") + '">Copy</button></div>').join("");
+  $("digests").querySelectorAll("button[data-copy]").forEach((b) => {
+    b.addEventListener("click", () => copyText(b.getAttribute("data-copy")));
+  });
+}
+
+function renderGapBoard() {
+  const snap = state.snapshot;
+  const reg = snap && Array.isArray(snap.gap_registry) ? snap.gap_registry : [];
+  const el = $("gapBoard");
+  if (reg.length === 0) {
+    el.innerHTML = '<div class="empty">快照未附缺口看板（或尚未載入）。</div>';
+    return;
+  }
+  el.innerHTML = reg.map((g) =>
+    '<div class="gapcard"><div class="row" style="justify-content:space-between">' +
+    '<span class="id">' + esc(g.id) + "</span>" +
+    '<span class="faint small mono">' + esc(g.source || "") + "</span></div>" +
+    "<p><b>" + esc(g.title) + "</b></p><p>" + esc(g.detail) + "</p></div>").join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* Render all                                                         */
+/* ------------------------------------------------------------------ */
+function render() {
+  renderHost();
+  renderBanner();
+  renderTasks();
+  renderIr();
+  renderEngines();
+  renderLedger();
+  renderDigests();
+  renderGapBoard();
+}
+
+async function reload() {
+  const r = await api("/api/latest");
+  if (r.body && r.body.ok) {
+    state.snapshot = r.body.snapshot;
+    state.lastLoadErr = null;
+  } else {
+    state.snapshot = null;
+    state.lastLoadErr = (r.body && (r.body.reason || r.body.detail)) || ("HTTP " + r.status);
+  }
+  render();
+  if (state.lastLoadErr) {
+    $("jobLine").textContent = "尚未有快照（" + state.lastLoadErr +
+      "）。可按 Run Pipeline 產生第一个唯讀快照。";
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Copy                                                               */
+/* ------------------------------------------------------------------ */
+async function copyText(txt) {
+  if (!txt) return;
+  try { await navigator.clipboard.writeText(txt); }
+  catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e2) {}
+    ta.remove();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Jobs                                                               */
+/* ------------------------------------------------------------------ */
+function setJobLine(text) { $("jobLine").textContent = text; }
+
+function watchJob(jobId, label) {
+  state.job = jobId;
+  if (state.jobTimer) clearInterval(state.jobTimer);
+  const log = $("jobLog");
+  log.classList.remove("hidden");
+  const tick = async () => {
+    const r = await api("/api/job?id=" + encodeURIComponent(jobId));
+    if (!r.body || !r.body.ok) {
+      setJobLine(label + "：工作狀態讀取失敗（" + (r.body && r.body.reason) + "）");
+      return;
+    }
+    const j = r.body;
+    setJobLine(label + "：" + j.status + " · " + (j.elapsed || 0) + "s · " + (j.step || ""));
+    log.textContent = j.tail || "";
+    log.scrollTop = log.scrollHeight;
+    if (j.status === "done" || j.status === "failed") {
+      clearInterval(state.jobTimer);
+      state.jobTimer = null;
+      state.job = null;
+      log.textContent += "\n[結束] status=" + j.status + " returncode=" + j.returncode;
+      await reload();
+      await refreshState();
+    }
+  };
+  tick();
+  state.jobTimer = setInterval(tick, 1200);
+}
+
+async function refreshState() {
+  const r = await api("/api/state");
+  if (!r.body || !r.body.ok) return;
+  const s = r.body;
+  const reg = s.regression;
+  $("regressChip").textContent = reg
+    ? ("回歸：" + reg.tag + " · pass=" + reg.pass + " fail=" + reg.fail)
+    : "回歸：尚無 SUMMARY 日誌";
+  $("regressChip").className = "chip" + (reg && reg.fail > 0 ? " alert" : reg ? "" : " warn");
+  $("regressChip").title = reg ? ("來源：" + reg.file) : "";
+  if (!s.nim_exe_exists) {
+    setJobLine("Nim 工具鏈不存在：" + s.nim_exe + "（可唯讀瀏覽既有快照，但無法執行）");
+  }
+}
+
+async function startRun(url, payload, label) {
+  $("btnRunPipe").disabled = $("btnP5").disabled = $("btnRegress").disabled = true;
+  setJobLine(label + "：送出中…");
+  const opts = { method: "POST", headers: { "Content-Type": "application/json" } };
+  if (payload) opts.body = JSON.stringify(payload);
+  const r = await api(url, opts);
+  if (!r.body || !r.body.ok) {
+    setJobLine(label + "：未啟動（" +
+      ((r.body && (r.body.reason || r.body.detail)) || ("HTTP " + r.status)) + "）");
+    $("btnRunPipe").disabled = $("btnP5").disabled = $("btnRegress").disabled = false;
+    return;
+  }
+  watchJob(r.body.job, label);
+  setTimeout(() => {
+    $("btnRunPipe").disabled = $("btnP5").disabled = $("btnRegress").disabled = false;
+  }, 1200);
+}
+
+/* ------------------------------------------------------------------ */
+/* Logs                                                               */
+/* ------------------------------------------------------------------ */
+async function loadLogs() {
+  const r = await api("/api/logs");
+  if (!r.body || !r.body.ok) {
+    $("logList").innerHTML = '<div class="empty">讀取失敗</div>';
+    return;
+  }
+  const logs = r.body.logs || [];
+  if (logs.length === 0) {
+    $("logList").innerHTML = '<div class="empty">nim/outs/logs 內沒有日誌。</div>';
+    return;
+  }
+  $("logList").innerHTML = logs.map((l) =>
+    '<button data-name="' + esc(l.name) + '"><span class="mono">' + esc(l.name) +
+    '</span><span class="meta">' + Math.round(l.size / 1024) + " KB · " +
+    esc(new Date(l.mtime * 1000).toLocaleString()) + "</span></button>").join("");
+  $("logList").querySelectorAll("button[data-name]").forEach((b) => {
+    b.addEventListener("click", () => openLog(b.getAttribute("data-name")));
+  });
+}
+
+async function openLog(name) {
+  const r = await api("/api/log?name=" + encodeURIComponent(name));
+  if (!r.body || !r.body.ok) {
+    $("logPreview").textContent = "讀取失敗：" + ((r.body && r.body.reason) || r.status);
+    return;
+  }
+  $("logPreview").textContent =
+    "== " + name + (r.body.truncated ? "（僅顯示尾端）" : "") + " ==\n\n" + r.body.text;
+}
+
+/* ------------------------------------------------------------------ */
+/* Wiring                                                             */
+/* ------------------------------------------------------------------ */
+$("btnReload").addEventListener("click", reload);
+$("btnRunPipe").addEventListener("click", () => startRun("/api/run-pipeline", {
+  text: $("nlText").value, mode: $("mode").value, policy: $("policy").value,
+}, "Run Pipeline"));
+$("btnP5").addEventListener("click", () => startRun("/api/run-p5", null, "Run P5 Suites"));
+$("btnRegress").addEventListener("click", () => startRun("/api/run-regress", null, "Run Regression"));
+
+$("btnSample").addEventListener("click", () => {
+  $("nlText").value = "The latency must be at most 200 ms. " +
+                      "The latency must be at least 10 ms.";
+});
+$("btnClear").addEventListener("click", () => { $("nlText").value = ""; });
+
+$("taskFilters").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-f]");
+  if (!b) return;
+  state.taskFilter = b.getAttribute("data-f");
+  $("taskFilters").querySelectorAll("button").forEach((x) =>
+    x.classList.toggle("on", x === b));
+  renderTasks();
+});
+
+$("btnOnlyGaps").addEventListener("click", () => {
+  state.onlyGaps = !state.onlyGaps;
+  $("btnOnlyGaps").textContent = state.onlyGaps ? "顯示全部事件" : "只看帶 gaps 的事件";
+  renderLedger();
+});
+
+$("btnCopyAll").addEventListener("click", () => {
+  const obs = state.snapshot && state.snapshot.observation ? state.snapshot.observation : {};
+  const t = obs.trajectory || {};
+  copyText(["TRAJ-HASH " + (t.trajectory_digest || ""),
+            "STEPS-HASH " + (t.steps_digest || ""),
+            "EVID-HASH " + (t.evidence_digest || "")].join("\n"));
+});
+
+$("btnLogs").addEventListener("click", loadLogs);
+$("btnBlueprint").addEventListener("click", async () => {
+  const r = await api("/api/blueprint");
+  if (!r.body || !r.body.ok) {
+    $("logPreview").textContent = "Blueprint 讀取失敗";
+    return;
+  }
+  $("logPreview").textContent = r.body.text;
+});
+
+$("autoRefresh").addEventListener("change", (ev) => {
+  if (state.autoTimer) { clearInterval(state.autoTimer); state.autoTimer = null; }
+  if (ev.target.checked) {
+    state.autoTimer = setInterval(() => {
+      if (!state.job) reload();
+    }, 5000);
+  }
+});
+
+(async function init() {
+  await reload();
+  await refreshState();
+  loadLogs();
+})();
+</script>
+</body>
+</html>

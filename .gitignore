@@ -1,0 +1,18 @@
+# Nim compiler caches and generated executables
+/nim/out/
+/nim/outs/nimcache/
+/nim/outs/nimcache-win/
+/nim/outs/nimcache-linux/
+/nim/outs/bin-win/
+/nim/outs/bin-linux/
+/nim/tests/*.exe
+/nim/tests/test_prometheus
+
+# Local UI snapshots, ledgers, jobs, and regression logs
+/nim/outs/ui/
+/nim/outs/logs/
+/out/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
